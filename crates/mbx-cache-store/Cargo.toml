@@ -1,6 +1,6 @@
 [package]
 name = "mbx-cache-store"
-version = "0.3.8"
+version = "0.3.9"
 description = "Unstable shared action-store retention and inspection for mbx embedders"
 edition.workspace = true
 rust-version.workspace = true
