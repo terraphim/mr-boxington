@@ -1560,6 +1560,76 @@ fn gc_leaves_a_locked_import_staging_tree_alone() {
 }
 
 #[test]
+fn total_budget_dry_run_discounts_reclaimable_import_staging() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = directory.path();
+    let older = store_object(store, &[b'a'; 100]);
+    let newer = store_object(store, &[b'b'; 100]);
+    age(store, &older, Duration::from_secs(7200));
+    age(store, &newer, Duration::from_secs(3600));
+
+    let root = store.join(IMPORT_STAGING_DIR);
+    let killed = root.join("import-killed");
+    let held = root.join("import-held");
+    let claimed = root.join("import-killed-claimed");
+    let fresh = root.join("import-fresh");
+    for (tree, bytes) in [
+        (&killed, 4096),
+        (&held, 512),
+        (&claimed, 2048),
+        (&fresh, 256),
+    ] {
+        std::fs::create_dir_all(tree.join(CAS_DIR)).unwrap();
+        std::fs::write(tree.join(CAS_DIR).join("blob"), vec![b'x'; bytes]).unwrap();
+    }
+    let claimed_lock = import_staging_lock_path(&claimed);
+    std::fs::write(&claimed_lock, [b'x'; 8]).unwrap();
+    let orphan = root.join("import-orphan.lock");
+    std::fs::write(&orphan, [b'x'; 32]).unwrap();
+    let held_orphan = root.join("import-held-orphan.lock");
+    std::fs::write(&held_orphan, [b'x'; 16]).unwrap();
+    let _orphan_claim = lock_import_staging(&root.join("import-held-orphan")).unwrap();
+    let _claim = lock_import_staging(&held).unwrap();
+
+    let stale = filetime::FileTime::from_system_time(
+        SystemTime::now() - IMPORT_STAGING_RETENTION - Duration::from_secs(60),
+    );
+    for path in [
+        &killed,
+        &held,
+        &claimed,
+        &claimed_lock,
+        &orphan,
+        &held_orphan,
+    ] {
+        crate::filetime_compat::set_file_times(path, stale, stale).unwrap();
+    }
+
+    let reclaimable = 4096 + 2048 + 8 + 32;
+    let remaining_metadata = metadata_footprint(store).unwrap().total_bytes() - reclaimable;
+    let limits = GcLimits {
+        max_store_bytes: stats(store).unwrap().total_bytes() + remaining_metadata,
+        ..GcLimits::default()
+    };
+
+    let preview = gc_with_limits(store, limits, true).unwrap();
+    assert_eq!(preview.removed_objects, 0);
+    assert_eq!(preview.removed_bytes, reclaimable);
+    assert_eq!(preview.remaining_metadata_bytes, remaining_metadata);
+    assert!(killed.exists() && orphan.exists());
+    assert!(claimed.exists() && claimed_lock.exists());
+    assert!(!import_staging_lock_path(&killed).exists());
+
+    assert_eq!(gc_with_limits(store, limits, false).unwrap(), preview);
+    assert!(!killed.exists() && !orphan.exists());
+    assert!(!claimed.exists() && !claimed_lock.exists());
+    assert!(!import_staging_lock_path(&killed).exists());
+    assert!(held.exists() && import_staging_lock_path(&held).exists());
+    assert!(held_orphan.exists(), "a held claim must survive a sweep");
+    assert!(fresh.exists(), "a fresh staging tree must be left alone");
+}
+
+#[test]
 fn export_requires_a_build_from_the_current_checkout() {
     let source = tempfile::tempdir().unwrap();
     let workspace = source.path().join("never-built");
@@ -2257,6 +2327,8 @@ fn a_free_space_sweep_reports_nothing_kept_when_it_evicts_nothing() {
                 remaining_bytes: content,
                 remaining_task_manifests: metadata.task_manifests,
                 remaining_task_manifest_bytes: metadata.task_manifest_bytes,
+                protected_task_manifests: metadata.task_manifests,
+                protected_task_manifest_bytes: metadata.task_manifest_bytes,
                 remaining_metadata_bytes: metadata.total_bytes(),
                 remaining_store_bytes: content.saturating_add(metadata.total_bytes()),
                 ..GcOutcome::default()
@@ -5516,4 +5588,41 @@ fn gc_outcome_separates_content_and_store_bytes() {
     assert_eq!(outcome.remaining_task_manifest_bytes, 100);
     assert_eq!(outcome.remaining_metadata_bytes, 100);
     assert_eq!(outcome.remaining_store_bytes, 150);
+}
+
+#[test]
+fn gc_outcome_reports_protected_manifest_over_the_cap() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = directory.path();
+    let identity = "3".repeat(64);
+    let path = young_manifest(store, &identity, 100, Duration::from_secs(60));
+    let mut held = fslock::LockFile::open(&task_manifest_lock_path(store, &identity)).unwrap();
+    held.lock().unwrap();
+    let limits = GcLimits {
+        manifests: TaskManifestRetention {
+            max_age: Some(TASK_MANIFEST_GRACE),
+            max_bytes: Some(10),
+            max_files: None,
+        },
+        ..GcLimits::default()
+    };
+
+    let dry = gc_with_limits(store, limits, true).unwrap();
+    assert_eq!(dry.protected_task_manifests, 1);
+    assert_eq!(dry.protected_task_manifest_bytes, 100);
+    assert!(dry.task_manifests_over_limit);
+    assert_eq!(dry.remaining_task_manifests, 1);
+    assert_eq!(dry.remaining_task_manifest_bytes, 100);
+
+    let outcome = gc_with_limits(store, limits, false).unwrap();
+    assert_eq!(outcome, dry);
+    assert!(path.exists());
+
+    let merged =
+        gc_dry_run_after_compilers_with_limits(store, limits, &CompilerSelection::default())
+            .unwrap();
+    assert_eq!(merged.protected_task_manifests, 1);
+    assert_eq!(merged.protected_task_manifest_bytes, 100);
+    assert!(merged.task_manifests_over_limit);
+    drop(held);
 }

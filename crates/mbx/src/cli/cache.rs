@@ -586,6 +586,14 @@ pub(super) struct GcActionStoreReport {
     pub(super) remaining_bytes: u64,
     pub(super) remaining_task_manifests: u64,
     pub(super) remaining_task_manifest_bytes: u64,
+    /// Remaining manifests a live checkout claims or a held lock protects.
+    /// They count in `remaining_task_manifests` and
+    /// `remaining_task_manifest_bytes` but the sweep could not collect them.
+    pub(super) protected_task_manifests: u64,
+    pub(super) protected_task_manifest_bytes: u64,
+    /// Whether remaining task manifests still exceed a count or byte cap,
+    /// which protected manifests can cause.
+    pub(super) task_manifests_over_limit: bool,
     pub(super) remaining_metadata_bytes: u64,
     pub(super) remaining_store_bytes: u64,
 }

@@ -1011,9 +1011,11 @@ values.
 count cap, the oldest unclaimed or unlocked entries go first. A manifest claimed
 by a live checkout is kept, and so is a manifest whose lock is held. A locked
 scheduler flight is kept. Protected entries can leave a tree over its cap; the
-collector reports `over_limit` and does not force removal. `mbx gc --dry-run`
-probes existing locks and reports the same plan without creating or modifying
-files.
+collector reports `over_limit` for scheduler flights and
+`task_manifests_over_limit` with `protected_task_manifests` and
+`protected_task_manifest_bytes` for task manifests, and does not force removal.
+`mbx gc --dry-run` probes existing locks and reports the same plan without
+creating or modifying files.
 
 Deleted-workspace build receipts keep the six-hour export grace. Task
 manifests keep the 24-hour idle grace unless a byte or count cap requires

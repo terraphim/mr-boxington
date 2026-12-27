@@ -410,6 +410,9 @@ pub(super) fn run(
                 remaining_bytes: report_outcome.remaining_bytes,
                 remaining_task_manifests: report_outcome.remaining_task_manifests,
                 remaining_task_manifest_bytes: report_outcome.remaining_task_manifest_bytes,
+                protected_task_manifests: report_outcome.protected_task_manifests,
+                protected_task_manifest_bytes: report_outcome.protected_task_manifest_bytes,
+                task_manifests_over_limit: report_outcome.task_manifests_over_limit,
                 remaining_metadata_bytes: report_outcome.remaining_metadata_bytes,
                 remaining_store_bytes: report_outcome.remaining_store_bytes,
             },
@@ -895,6 +898,15 @@ pub(super) fn print_gc_store_outcome(outcome: &store::GcOutcome, dry_run: bool) 
         println!(
             "{prefix}dropped {} session event streams",
             outcome.removed_session_streams
+        );
+    }
+    if outcome.task_manifests_over_limit {
+        println!(
+            "kept {} protected task manifests ({} logical) over the task manifest cap",
+            outcome.protected_task_manifests,
+            ByteSize::b(outcome.protected_task_manifest_bytes)
+                .display()
+                .iec(),
         );
     }
 }
@@ -2034,6 +2046,9 @@ fn add_gc_outcome(total: &mut store::GcOutcome, outcome: store::GcOutcome) {
     total.remaining_bytes = outcome.remaining_bytes;
     total.remaining_task_manifests = outcome.remaining_task_manifests;
     total.remaining_task_manifest_bytes = outcome.remaining_task_manifest_bytes;
+    total.protected_task_manifests = outcome.protected_task_manifests;
+    total.protected_task_manifest_bytes = outcome.protected_task_manifest_bytes;
+    total.task_manifests_over_limit = outcome.task_manifests_over_limit;
     total.remaining_metadata_bytes = outcome.remaining_metadata_bytes;
     total.remaining_store_bytes = outcome.remaining_store_bytes;
 }

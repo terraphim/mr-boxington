@@ -373,6 +373,15 @@ pub struct GcOutcome {
     /// Remaining task manifests and their bytes.
     pub remaining_task_manifests: u64,
     pub remaining_task_manifest_bytes: u64,
+    /// The part of the remaining manifests a live checkout claims or a held
+    /// lock protects, and their bytes. They count in
+    /// `remaining_task_manifests` and `remaining_task_manifest_bytes` but the
+    /// sweep could not collect them.
+    pub protected_task_manifests: u64,
+    pub protected_task_manifest_bytes: u64,
+    /// Whether remaining task manifests still exceed a count or byte cap,
+    /// which protected manifests can cause.
+    pub task_manifests_over_limit: bool,
     /// All remaining metadata bytes in the action store.
     pub remaining_metadata_bytes: u64,
     /// Remaining content plus metadata in the action store.
@@ -3195,7 +3204,8 @@ fn collect(
     let session_prune = prune_sessions(store, dry_run, sessions)?;
     outcome.removed_session_streams += session_prune.removed_streams;
     outcome.removed_bytes += session_prune.removed_bytes;
-    prune_import_staging(store, dry_run);
+    let removed_import_bytes = prune_import_staging(store, dry_run);
+    outcome.removed_bytes = outcome.removed_bytes.saturating_add(removed_import_bytes);
     let removed_staging_bytes = prune_remote_staging(store, dry_run);
     outcome.removed_bytes = outcome.removed_bytes.saturating_add(removed_staging_bytes);
 
@@ -3209,6 +3219,7 @@ fn collect(
             .saturating_add(manifests.removed_compiler_record_bytes)
             .saturating_add(session_prune.removed_bytes)
             .saturating_add(stale_record_bytes)
+            .saturating_add(removed_import_bytes)
             .saturating_add(removed_staging_bytes);
         remaining_metadata = remaining_metadata.saturating_sub(planned);
     }
@@ -3414,6 +3425,9 @@ fn collect(
     outcome.remaining_bytes = live_bytes;
     outcome.remaining_task_manifests = manifests.remaining_manifests;
     outcome.remaining_task_manifest_bytes = manifests.remaining_bytes;
+    outcome.protected_task_manifests = manifests.protected_manifests;
+    outcome.protected_task_manifest_bytes = manifests.protected_bytes;
+    outcome.task_manifests_over_limit = manifests.over_limit;
     outcome.remaining_metadata_bytes = remaining_metadata;
     outcome.remaining_store_bytes = live_bytes.saturating_add(remaining_metadata);
     Ok(FreeSpaceOutcome {
@@ -3703,6 +3717,9 @@ fn merge_gc_outcome(total: &mut GcOutcome, outcome: GcOutcome) {
     total.remaining_bytes = outcome.remaining_bytes;
     total.remaining_task_manifests = outcome.remaining_task_manifests;
     total.remaining_task_manifest_bytes = outcome.remaining_task_manifest_bytes;
+    total.protected_task_manifests = outcome.protected_task_manifests;
+    total.protected_task_manifest_bytes = outcome.protected_task_manifest_bytes;
+    total.task_manifests_over_limit = outcome.task_manifests_over_limit;
     total.remaining_metadata_bytes = outcome.remaining_metadata_bytes;
     total.remaining_store_bytes = outcome.remaining_store_bytes;
 }
@@ -3840,14 +3857,15 @@ fn rustc_version_of(cas: &LocalCas, action: &CacheDigest) -> Option<String> {
 /// holds no claim this could consult, and one that has been extracting for a
 /// day has worse problems than a stale directory. Failures are logged rather
 /// than returned, because losing a staging tree must not fail a sweep.
-fn prune_import_staging(store: &Path, dry_run: bool) {
-    if dry_run {
-        return;
-    }
+///
+/// Returns the file bytes removed, or in a dry run the bytes a real run would
+/// remove. A dry run only reads: it probes claims without creating them.
+fn prune_import_staging(store: &Path, dry_run: bool) -> u64 {
     let root = store.join(IMPORT_STAGING_DIR);
     let Ok(entries) = read_dir_or_empty(&root) else {
-        return;
+        return 0;
     };
+    let mut removed_bytes = 0_u64;
     for entry in entries {
         let Ok(metadata) = entry.metadata() else {
             continue;
@@ -3868,8 +3886,11 @@ fn prune_import_staging(store: &Path, dry_run: bool) {
                 .extension()
                 .is_some_and(|extension| extension == "lock")
                 && !claimed_staging_path(&path).exists()
+                && lock_is_free_for_probe(&path)
+                && (dry_run || std::fs::remove_file(&path).is_ok())
+                && metadata.is_file()
             {
-                let _ = std::fs::remove_file(&path);
+                removed_bytes = removed_bytes.saturating_add(metadata.len());
             }
             continue;
         }
@@ -3879,10 +3900,41 @@ fn prune_import_staging(store: &Path, dry_run: bool) {
         // restore. A lock nobody holds is one the kernel released for a
         // process that is gone.
         let lock_path = import_staging_lock_path(&path);
-        let Ok(mut lock) = mbx_cache_core::open_shared_lock(&lock_path) else {
-            continue;
+        let lock_bytes = std::fs::symlink_metadata(&lock_path)
+            .ok()
+            .filter(std::fs::Metadata::is_file)
+            .map_or(0, |metadata| metadata.len());
+        let claim = if dry_run {
+            if !lock_is_free_for_probe(&lock_path) {
+                continue;
+            }
+            None
+        } else {
+            let Ok(mut lock) = mbx_cache_core::open_shared_lock(&lock_path) else {
+                continue;
+            };
+            if !matches!(lock.try_lock(), Ok(true)) {
+                continue;
+            }
+            Some(lock)
         };
-        if !matches!(lock.try_lock(), Ok(true)) {
+        // Measured before removal, the only time a real run can see them.
+        let tree_bytes = match walk_files(&path) {
+            Ok(files) => files
+                .iter()
+                .fold(0_u64, |total, file| total.saturating_add(file.size)),
+            Err(error) => {
+                log::debug!(
+                    "could not measure abandoned import staging {}: {error}",
+                    path.display()
+                );
+                0
+            }
+        };
+        if dry_run {
+            removed_bytes = removed_bytes
+                .saturating_add(tree_bytes)
+                .saturating_add(lock_bytes);
             continue;
         }
         if let Err(error) = std::fs::remove_dir_all(&path) {
@@ -3892,9 +3944,17 @@ fn prune_import_staging(store: &Path, dry_run: bool) {
             );
             continue;
         }
-        drop(lock);
-        let _ = std::fs::remove_file(&lock_path);
+        removed_bytes = removed_bytes.saturating_add(tree_bytes);
+        drop(claim);
+        match std::fs::remove_file(&lock_path) {
+            Ok(()) => removed_bytes = removed_bytes.saturating_add(lock_bytes),
+            Err(error) => log::debug!(
+                "could not remove import staging claim {}: {error}",
+                lock_path.display()
+            ),
+        }
     }
+    removed_bytes
 }
 
 /// Reclaim temporary remote downloads left by interrupted builds. Downloads

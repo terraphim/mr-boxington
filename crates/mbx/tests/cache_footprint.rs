@@ -331,6 +331,9 @@ fn gc_report_v1_serializes_new_sections() {
         "removed_task_manifest_bytes",
         "remaining_task_manifests",
         "remaining_task_manifest_bytes",
+        "protected_task_manifests",
+        "protected_task_manifest_bytes",
+        "task_manifests_over_limit",
         "remaining_metadata_bytes",
         "remaining_store_bytes",
     ] {
@@ -388,4 +391,56 @@ fn cache_stats_reports_metadata_and_directory_totals() {
     assert_eq!(report["cache_dir_bytes"], 350);
     assert_eq!(report["build_server_input_bytes"], 50);
     assert_eq!(report["other_bytes"], 0);
+}
+
+#[test]
+fn gc_reports_protected_manifest_over_its_cap() {
+    let root = tempfile::tempdir().unwrap();
+    let cache = root.path();
+    let store = cache.join("actions");
+    let identity = "7".repeat(64);
+    // Sparse: the manifest byte cap counts logical bytes, not blocks on disk.
+    let manifest = store.join(format!("task-manifests/v1/{identity}.bin"));
+    std::fs::create_dir_all(manifest.parent().unwrap()).unwrap();
+    std::fs::File::create(&manifest)
+        .unwrap()
+        .set_len(65 * 1024 * 1024)
+        .unwrap();
+    let lock = write_file(
+        &store.join(format!("task-manifests/v1/locks/{identity}.lock")),
+        b"",
+        None,
+    );
+    let held = OpenOptions::new().write(true).open(&lock).unwrap();
+    held.lock().unwrap();
+    // `gc.max_total_size` narrows the manifest byte cap to max(64 MiB, total/8).
+    let env = [("MBX_GC_MAX_TOTAL_SIZE", "64MiB")];
+
+    let preview = parse_json(&mbx(cache, &["gc", "--dry-run", "--json"], &env));
+    let action_store = &preview["action_store"];
+    assert_eq!(action_store["protected_task_manifests"], 1);
+    assert_eq!(
+        action_store["protected_task_manifest_bytes"],
+        65 * 1024 * 1024
+    );
+    assert_eq!(action_store["task_manifests_over_limit"], true);
+    assert!(manifest.exists());
+
+    let real = parse_json(&mbx(cache, &["gc", "--json"], &env));
+    assert_eq!(real["action_store"], preview["action_store"]);
+
+    let text = mbx(cache, &["gc"], &env);
+    assert!(
+        text.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&text.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&text.stdout);
+    assert!(
+        stdout.contains("1 protected task manifests")
+            && stdout.contains("over the task manifest cap"),
+        "stdout: {stdout}"
+    );
+    assert!(manifest.exists());
+    drop(held);
 }
