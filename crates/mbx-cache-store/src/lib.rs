@@ -4,11 +4,12 @@
 //! `action-results/v1` for the results that reference them, `task-manifests/v1`
 //! for the prediction index, `checkouts/v1` for the checkouts that have built
 //! each identity, `build-receipts/v1` for exact completed build closures, and
-//! `sessions/v1` for per-build event streams. Only the first two are collected
-//! for size; receipts are small, checkout records expire with their checkout
-//! claims, a manifest goes once no live checkout claims its identity, and
-//! session streams are bounded by age and count because they are history
-//! rather than cache content.
+//! `sessions/v1` for per-build event streams. Compiled content and remaining
+//! metadata both count toward the store budget. Task manifests carry age,
+//! byte, and count limits and keep live-claimed manifests and held locks.
+//! Session streams are bounded by age and count. Build receipts, checkout
+//! records, and staging are measured as metadata and keep their own export and
+//! checkout lifecycles.
 
 pub mod checkout_reads;
 mod events;
