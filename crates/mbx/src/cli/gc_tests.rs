@@ -2284,3 +2284,51 @@ fn only_a_build_server_size_seen_whole_is_recorded_for_other_accounts() {
         "a part would hide the rest"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn explicit_gc_shared_disk_holding_includes_store_metadata() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let directory = tempfile::tempdir().unwrap();
+    let config = super::cargo_tests::managed_target_config(directory.path());
+    let store = config.store_dir();
+    let identity = "9".repeat(64);
+    let manifest = store.join(format!("task-manifests/v1/{identity}.bin"));
+    std::fs::create_dir_all(manifest.parent().unwrap()).unwrap();
+    std::fs::write(&manifest, vec![b'x'; 200]).unwrap();
+    let object = store.join("cas/v1/object");
+    std::fs::create_dir_all(object.parent().unwrap()).unwrap();
+    std::fs::write(&object, vec![b'y'; 100]).unwrap();
+
+    let outcome = store::gc_with_limits(&store, store::GcLimits::default(), false).unwrap();
+    assert_eq!(
+        gc::store_holding_bytes(&outcome),
+        outcome.remaining_store_bytes
+    );
+    assert!(
+        outcome.remaining_store_bytes > outcome.remaining_bytes,
+        "the store outcome must include metadata"
+    );
+
+    let registry = directory.path().join("registry");
+    std::fs::create_dir_all(&registry).unwrap();
+    std::fs::set_permissions(&registry, std::fs::Permissions::from_mode(0o1777)).unwrap();
+    gc::record_holdings_at(
+        Some(registry.clone()),
+        &config,
+        gc::store_holding_bytes(&outcome),
+        None,
+        None,
+    );
+    let record = std::fs::read_dir(&registry)
+        .unwrap()
+        .flatten()
+        .find(|entry| entry.file_name().to_string_lossy().ends_with(".json"))
+        .unwrap();
+    let json: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(record.path()).unwrap()).unwrap();
+    let bytes = json["holdings"][0]["bytes"].as_u64().unwrap();
+    assert_eq!(bytes, outcome.remaining_store_bytes);
+    assert!(bytes > outcome.remaining_bytes);
+}

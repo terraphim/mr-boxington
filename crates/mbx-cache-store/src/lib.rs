@@ -2994,12 +2994,26 @@ pub fn gc_for_free_space(
     max_bytes: u64,
     sessions: SessionRetention,
 ) -> Result<FreeSpaceOutcome> {
+    gc_for_free_space_with_manifests(store, max_bytes, TaskManifestRetention::default(), sessions)
+}
+
+/// Collect to free disk space using explicit task-manifest retention limits.
+///
+/// This keeps the low-disk content budget of [`gc_for_free_space`] while
+/// evaluating manifest protection and over-limit state against the caller's
+/// configured limits instead of the defaults.
+pub fn gc_for_free_space_with_manifests(
+    store: &Path,
+    max_bytes: u64,
+    manifests: TaskManifestRetention,
+    sessions: SessionRetention,
+) -> Result<FreeSpaceOutcome> {
     collect(
         store,
         Budget::Content(max_bytes),
         false,
         HashSet::new(),
-        TaskManifestRetention::default(),
+        manifests,
         sessions,
         PendingExports::KeepRecent {
             now: SystemTime::now(),

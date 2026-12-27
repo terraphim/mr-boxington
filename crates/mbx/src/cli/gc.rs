@@ -365,7 +365,7 @@ pub(super) fn run(
     if !dry_run {
         record_holdings(
             config,
-            report_outcome.remaining_bytes,
+            store_holding_bytes(&report_outcome),
             final_non_store_bytes,
             build_server_holding(build_server.as_ref(), low_disk.build_server.as_ref()),
         );
@@ -1224,7 +1224,7 @@ pub(super) fn run_sweep_body(config: &Config, retention: &RetentionSettings) -> 
     }
     record_holdings(
         config,
-        report_outcome.remaining_store_bytes,
+        store_holding_bytes(&report_outcome),
         non_store_bytes,
         build_server_holding(build_server.as_ref(), low_disk.build_server.as_ref()),
     );
@@ -1235,13 +1235,33 @@ pub(super) fn run_sweep_body(config: &Config, retention: &RetentionSettings) -> 
 /// Leave a record of what this cache occupies after a collection, for other
 /// accounts on the machine whose collections find their disk still short.
 /// See [`crate::shared_disk`].
+pub(super) fn store_holding_bytes(outcome: &store::GcOutcome) -> u64 {
+    outcome.remaining_store_bytes
+}
+
 fn record_holdings(
     config: &Config,
     store_bytes: u64,
     non_store_bytes: Option<u64>,
     build_server_bytes: Option<u64>,
 ) {
-    let Some(root) = crate::shared_disk::root() else {
+    record_holdings_at(
+        crate::shared_disk::root(),
+        config,
+        store_bytes,
+        non_store_bytes,
+        build_server_bytes,
+    );
+}
+
+pub(super) fn record_holdings_at(
+    root: Option<PathBuf>,
+    config: &Config,
+    store_bytes: u64,
+    non_store_bytes: Option<u64>,
+    build_server_bytes: Option<u64>,
+) {
+    let Some(root) = root else {
         return;
     };
     if let Some(bytes) = build_server_bytes {
@@ -1966,7 +1986,12 @@ fn collect_low_disk_store(
     // cost it the build it just ran, so they are not part of what a short
     // disk can claim. `gc.store_reserve_size` still stops the store from
     // taking the last of the disk.
-    let swept = match store::gc_for_free_space(&store, limit, retention.sessions()) {
+    let swept = match store::gc_for_free_space_with_manifests(
+        &store,
+        limit,
+        manifest_retention(retention),
+        retention.sessions(),
+    ) {
         Ok(swept) => swept,
         Err(error) => {
             log::warn!("the store was not swept: {error}");

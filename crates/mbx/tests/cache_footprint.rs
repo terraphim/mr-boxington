@@ -14,7 +14,8 @@ fn mbx(cache: &Path, args: &[&str], extra_env: &[(&str, &str)]) -> Output {
         .env("HOME", cache)
         .env("MBX_CACHE_DIR", cache)
         .env("MBX_TARGET_ROOT", cache.join("targets"))
-        .env("MBX_GC_AUTO", "0");
+        .env("MBX_GC_AUTO", "0")
+        .env("MBX_GC_MIN_FREE_SIZE", "none");
     for (name, value) in extra_env {
         command.env(name, value);
     }
@@ -441,6 +442,42 @@ fn gc_reports_protected_manifest_over_its_cap() {
             && stdout.contains("over the task manifest cap"),
         "stdout: {stdout}"
     );
+    assert!(manifest.exists());
+    drop(held);
+}
+
+#[test]
+fn gc_low_disk_keeps_protected_manifest_overage() {
+    let root = tempfile::tempdir().unwrap();
+    let cache = root.path();
+    let store = cache.join("actions");
+    let identity = "8".repeat(64);
+    let manifest = store.join(format!("task-manifests/v1/{identity}.bin"));
+    std::fs::create_dir_all(manifest.parent().unwrap()).unwrap();
+    std::fs::File::create(&manifest)
+        .unwrap()
+        .set_len(65 * 1024 * 1024)
+        .unwrap();
+    let lock = write_file(
+        &store.join(format!("task-manifests/v1/locks/{identity}.lock")),
+        b"",
+        None,
+    );
+    let held = OpenOptions::new().write(true).open(&lock).unwrap();
+    held.lock().unwrap();
+    let env = [
+        ("MBX_GC_MAX_TOTAL_SIZE", "64MiB"),
+        ("MBX_GC_MIN_FREE_SIZE", "1TiB"),
+    ];
+
+    let real = parse_json(&mbx(cache, &["gc", "--json"], &env));
+    let action_store = &real["action_store"];
+    assert_eq!(action_store["protected_task_manifests"], 1);
+    assert_eq!(
+        action_store["protected_task_manifest_bytes"],
+        65 * 1024 * 1024
+    );
+    assert_eq!(action_store["task_manifests_over_limit"], true);
     assert!(manifest.exists());
     drop(held);
 }
