@@ -136,45 +136,122 @@ pub(crate) struct Cache {
     /// they could not be listed.
     build_server_inputs: Option<u64>,
     build_server_input_bytes: Option<u64>,
+    task_manifests: u64,
+    task_manifest_bytes: u64,
+    task_manifest_locks: u64,
+    task_manifest_lock_bytes: u64,
+    compiler_records: u64,
+    compiler_record_bytes: u64,
+    session_stream_bytes: u64,
+    build_receipt_bytes: u64,
+    checkout_record_bytes: u64,
+    staging_bytes: u64,
+    scheduler_flights: u64,
+    scheduler_flight_bytes: u64,
+    incremental_bytes: u64,
+    generated_bytes: u64,
+    metadata_bytes: u64,
+    managed_bytes: u64,
+    cache_dir_bytes: u64,
+    other_bytes: u64,
+    total_bytes: u64,
 }
 
 pub(crate) fn collect(store: &Path, target_root: &Path, cache_dir: &Path) -> Result<Report> {
     let tally = savings::read_tally(store);
     // Sizing the target directories and reading the store are independent and
     // both bound by the filesystem, so they overlap.
-    let (stats, targets, sharing, build_server) = std::thread::scope(|scope| {
+    let (
+        footprint,
+        targets,
+        sharing,
+        build_server,
+        scheduler,
+        incremental,
+        generated,
+        cache_dir_bytes,
+    ) = std::thread::scope(|scope| {
         let targets = scope.spawn(|| target::stats(target_root));
         let sharing = scope.spawn(|| store::live_project_cache_bytes(store));
         let build_server = scope.spawn(|| {
             crate::build_server::inputs::stats(&crate::build_server::inputs::state_dir(cache_dir))
         });
-        let stats = store::stats(store);
+        let scheduler = scope.spawn(|| crate::scheduler::flight_stats(cache_dir));
+        let incremental = scope.spawn(|| crate::incremental::stats(&cache_dir.join("incremental")));
+        let generated =
+            scope.spawn(|| crate::out_dir::stats(&cache_dir.join(crate::out_dir::ROOT)));
+        let cache_dir_bytes = scope.spawn(|| crate::footprint::directory_bytes(cache_dir));
+        let footprint = store::footprint(store);
         (
-            stats,
+            footprint,
             targets.join(),
             sharing.join(),
             build_server.join().ok().flatten(),
+            scheduler.join(),
+            incremental.join(),
+            generated.join(),
+            cache_dir_bytes.join(),
         )
     });
-    let stats = stats?;
+    let footprint = footprint?;
     let targets = targets.map_err(|_| eyre::eyre!("sizing target directories panicked"))??;
     let live_cache_bytes =
         sharing.map_err(|_| eyre::eyre!("sizing the cache store panicked"))??;
+    let scheduler =
+        scheduler.map_err(|_| eyre::eyre!("measuring scheduler flights panicked"))??;
+    let incremental =
+        incremental.map_err(|_| eyre::eyre!("measuring learned incremental state panicked"))??;
+    let generated = generated
+        .map_err(|_| eyre::eyre!("measuring generated source trees panicked"))?
+        .map_or(0, |outcome| outcome.remaining_bytes);
+    let cache_dir_bytes =
+        cache_dir_bytes.map_err(|_| eyre::eyre!("walking the cache directory panicked"))??;
+    let content_bytes = footprint.content_bytes();
+    let metadata = footprint.metadata;
+    let metadata_bytes = metadata.total_bytes().saturating_add(scheduler.bytes);
+    let managed_bytes = content_bytes
+        .saturating_add(metadata_bytes)
+        .saturating_add(targets.bytes)
+        .saturating_add(incremental.bytes)
+        .saturating_add(generated);
+    let build_server_input_bytes = build_server.as_ref().map(|inputs| inputs.remaining_bytes);
+    let other_bytes = cache_dir_bytes
+        .saturating_sub(managed_bytes)
+        .saturating_sub(build_server_input_bytes.unwrap_or(0));
     Ok(Report {
         scheduler: None,
         version: 1,
         store: store.display().to_string(),
         savings: Lifetime::from(&tally),
         cache: Cache {
-            objects: stats.objects,
-            bytes: stats.total_bytes(),
+            objects: footprint.objects,
+            bytes: content_bytes,
             managed_targets: targets.views,
             managed_target_bytes: targets.bytes,
             untracked_targets: targets.untracked,
             build_server_inputs: build_server.as_ref().map(|inputs| inputs.remaining_inputs),
-            build_server_input_bytes: build_server.as_ref().map(|inputs| inputs.remaining_bytes),
+            build_server_input_bytes,
+            task_manifests: metadata.task_manifests,
+            task_manifest_bytes: metadata.task_manifest_bytes,
+            task_manifest_locks: metadata.task_manifest_locks,
+            task_manifest_lock_bytes: metadata.task_manifest_lock_bytes,
+            compiler_records: metadata.compiler_records,
+            compiler_record_bytes: metadata.compiler_record_bytes,
+            session_stream_bytes: metadata.session_stream_bytes,
+            build_receipt_bytes: metadata.build_receipt_bytes,
+            checkout_record_bytes: metadata.checkout_record_bytes,
+            staging_bytes: metadata.staging_bytes,
+            scheduler_flights: scheduler.bases,
+            scheduler_flight_bytes: scheduler.bytes,
+            incremental_bytes: incremental.bytes,
+            generated_bytes: generated,
+            metadata_bytes,
+            managed_bytes,
+            cache_dir_bytes,
+            other_bytes,
+            total_bytes: cache_dir_bytes,
         },
-        sharing: SharingEstimate::from_live_projects(&live_cache_bytes, stats.total_bytes()),
+        sharing: SharingEstimate::from_live_projects(&live_cache_bytes, content_bytes),
     })
 }
 
@@ -370,6 +447,46 @@ impl Report {
             size(self.cache.bytes),
             self.cache.objects
         ));
+        lines.push(format!(
+            "cache metadata           {}",
+            size(self.cache.metadata_bytes)
+        ));
+        lines.push(format!(
+            "  task manifests         {} in {} files",
+            size(self.cache.task_manifest_bytes),
+            self.cache.task_manifests
+        ));
+        lines.push(format!(
+            "  task manifest locks    {} in {} files",
+            size(self.cache.task_manifest_lock_bytes),
+            self.cache.task_manifest_locks
+        ));
+        lines.push(format!(
+            "  compiler records       {} in {} files",
+            size(self.cache.compiler_record_bytes),
+            self.cache.compiler_records
+        ));
+        lines.push(format!(
+            "  session streams        {}",
+            size(self.cache.session_stream_bytes)
+        ));
+        lines.push(format!(
+            "  build receipts         {}",
+            size(self.cache.build_receipt_bytes)
+        ));
+        lines.push(format!(
+            "  checkout records       {}",
+            size(self.cache.checkout_record_bytes)
+        ));
+        lines.push(format!(
+            "  export staging         {}",
+            size(self.cache.staging_bytes)
+        ));
+        lines.push(format!(
+            "  scheduler flights      {} in {} bases",
+            size(self.cache.scheduler_flight_bytes),
+            self.cache.scheduler_flights
+        ));
         let untracked = match self.cache.untracked_targets {
             0 => String::new(),
             count => format!(", {count} without a record"),
@@ -379,6 +496,28 @@ impl Report {
             self.cache.managed_targets,
             size(self.cache.managed_target_bytes)
         ));
+        lines.push(format!(
+            "learned incremental      {}",
+            size(self.cache.incremental_bytes)
+        ));
+        lines.push(format!(
+            "generated source trees   {}",
+            size(self.cache.generated_bytes)
+        ));
+        lines.push(format!(
+            "managed cache total      {}",
+            size(self.cache.managed_bytes)
+        ));
+        lines.push(format!(
+            "cache directory total    {} (includes build-server inputs)",
+            size(self.cache.cache_dir_bytes)
+        ));
+        if self.cache.other_bytes > 0 {
+            lines.push(format!(
+                "unclassified cache files {}",
+                size(self.cache.other_bytes)
+            ));
+        }
         match (
             self.cache.build_server_inputs,
             self.cache.build_server_input_bytes,
@@ -587,5 +726,95 @@ mod tests {
         assert_eq!(json["cache"]["bytes"], 0);
         assert!(report.text(true).contains("no savings recorded yet"));
         assert!(!store.join(savings::TALLY_FILE).exists());
+    }
+
+    #[test]
+    fn stats_cache_total_equals_walk() {
+        let root = tempfile::tempdir().unwrap();
+        let cache = root.path();
+        let store = cache.join("actions");
+        let targets = cache.join("targets");
+        let identity = "a".repeat(64);
+        let write = |path: std::path::PathBuf, bytes: usize| {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, vec![b'x'; bytes]).unwrap();
+        };
+        write(store.join("cas/v1/object"), 120);
+        write(store.join(format!("task-manifests/v1/{identity}.bin")), 200);
+        write(
+            store.join(format!("task-manifests/v1/locks/{identity}.lock")),
+            10,
+        );
+        let input = cache
+            .join("build-server")
+            .join("inputs")
+            .join("aa")
+            .join("aa-test");
+        write(input, 80);
+        write(cache.join("junk.bin"), 30);
+
+        let report = collect(&store, &targets, cache).unwrap();
+        let json = serde_json::to_value(&report).unwrap();
+        let cache_json = &json["cache"];
+        assert_eq!(cache_json["total_bytes"], 440);
+        assert_eq!(cache_json["cache_dir_bytes"], 440);
+        assert_eq!(cache_json["bytes"], 120);
+        assert_eq!(cache_json["task_manifests"], 1);
+        assert_eq!(cache_json["task_manifest_bytes"], 200);
+        assert_eq!(cache_json["task_manifest_locks"], 1);
+        assert_eq!(cache_json["task_manifest_lock_bytes"], 10);
+        assert_eq!(cache_json["metadata_bytes"], 210);
+        assert_eq!(cache_json["build_server_input_bytes"], 80);
+        assert_eq!(cache_json["managed_bytes"], 330);
+        assert_eq!(cache_json["other_bytes"], 30);
+    }
+
+    #[test]
+    fn stats_build_server_inputs_stay_separate() {
+        let root = tempfile::tempdir().unwrap();
+        let cache = root.path();
+        let store = cache.join("actions");
+        let targets = cache.join("targets");
+        let input = cache
+            .join("build-server")
+            .join("inputs")
+            .join("bb")
+            .join("bb-test");
+        std::fs::create_dir_all(input.parent().unwrap()).unwrap();
+        std::fs::write(&input, vec![b'x'; 400]).unwrap();
+        std::fs::create_dir_all(store.join("cas/v1")).unwrap();
+        std::fs::write(store.join("cas/v1/object"), vec![b'y'; 100]).unwrap();
+
+        let report = collect(&store, &targets, cache).unwrap();
+
+        assert_eq!(report.cache.build_server_input_bytes, Some(400));
+        assert_eq!(report.cache.metadata_bytes, 0);
+        assert_eq!(report.cache.managed_bytes, 100);
+        assert_eq!(report.cache.cache_dir_bytes, 500);
+        assert_eq!(report.cache.total_bytes, 500);
+        assert_eq!(report.cache.other_bytes, 0);
+    }
+
+    #[test]
+    fn stats_sharing_still_uses_content_bytes() {
+        let root = tempfile::tempdir().unwrap();
+        let cache = root.path();
+        let store = cache.join("actions");
+        let targets = cache.join("targets");
+        let identity = "b".repeat(64);
+        std::fs::create_dir_all(store.join("cas/v1")).unwrap();
+        std::fs::write(store.join("cas/v1/object"), vec![b'y'; 100]).unwrap();
+        std::fs::create_dir_all(store.join("task-manifests/v1")).unwrap();
+        std::fs::write(
+            store.join(format!("task-manifests/v1/{identity}.bin")),
+            vec![b'x'; 500],
+        )
+        .unwrap();
+
+        let report = collect(&store, &targets, cache).unwrap();
+
+        assert_eq!(report.cache.bytes, 100);
+        assert_eq!(report.cache.metadata_bytes, 500);
+        assert_eq!(report.sharing.shared_store_bytes, 100);
     }
 }

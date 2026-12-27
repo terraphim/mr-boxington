@@ -60,7 +60,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, ExitStatus};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 /// Directory under the cache root holding the pool.
 const SCHEDULER_DIR: &str = "scheduler";
@@ -2187,54 +2187,353 @@ fn record_path(lock_path: &Path) -> PathBuf {
 /// month -- and identities churn with every toolchain and dependency bump,
 /// which is why the directory needs a sweep at all.
 const FLIGHT_MAX_AGE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+/// Default byte cap for scheduler flight files.
+const DEFAULT_FLIGHT_MAX_BYTES: u64 = 64 * 1024 * 1024;
+/// Smallest flight byte cap when `gc.max_total_size` narrows it.
+const MIN_FLIGHT_MAX_BYTES: u64 = 8 * 1024 * 1024;
+/// Default cap on flight bases.
+const DEFAULT_FLIGHT_MAX_BASES: usize = 16_384;
 
-/// Drop flight files whose invocations nobody compiles any more.
+/// Limits for scheduler flight collection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FlightLimits {
+    pub max_age: Duration,
+    pub max_bases: usize,
+    pub max_bytes: u64,
+}
+
+impl FlightLimits {
+    /// Flight limits narrowed to a share of `gc.max_total_size`.
+    ///
+    /// The byte cap is one thirty-second of the total, at least 8 MiB, and
+    /// never above the 64 MiB default. Age and base count keep their base
+    /// values.
+    pub(crate) fn for_total_budget(max_total_bytes: Option<u64>) -> Self {
+        let max_bytes = max_total_bytes.map_or(DEFAULT_FLIGHT_MAX_BYTES, |total| {
+            (total / 32).clamp(MIN_FLIGHT_MAX_BYTES, DEFAULT_FLIGHT_MAX_BYTES)
+        });
+        Self {
+            max_age: FLIGHT_MAX_AGE,
+            max_bases: DEFAULT_FLIGHT_MAX_BASES,
+            max_bytes,
+        }
+    }
+}
+
+/// File count and bytes held by scheduler flight files.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct FlightStats {
+    pub bases: u64,
+    pub files: u64,
+    pub bytes: u64,
+}
+
+/// Result of one scheduler flight collection pass.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FlightPrune {
+    pub removed_bases: u64,
+    pub removed_files: u64,
+    pub removed_bytes: u64,
+    pub kept_active: u64,
+    pub remaining: FlightStats,
+    pub over_limit: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FlightKind {
+    Base,
+    Prediction,
+    Attempt,
+    Owner,
+}
+
+struct FlightFile {
+    path: PathBuf,
+    kind: FlightKind,
+    size: u64,
+}
+
+struct FlightGroup {
+    base: Option<PathBuf>,
+    files: Vec<FlightFile>,
+    bytes: u64,
+    last_used: SystemTime,
+    removed: bool,
+}
+
+fn flight_dir(cache_dir: &Path) -> PathBuf {
+    cache_dir.join(SCHEDULER_DIR).join(INFLIGHT_DIR)
+}
+
+fn flight_suffix_kind(path: &Path) -> Option<FlightKind> {
+    let name = path.file_name()?.to_string_lossy();
+    if name.ends_with(".prediction") {
+        Some(FlightKind::Prediction)
+    } else if name.ends_with(".attempt") {
+        Some(FlightKind::Attempt)
+    } else if name.ends_with(".owner") {
+        Some(FlightKind::Owner)
+    } else {
+        None
+    }
+}
+
+fn flight_base_key(path: &Path) -> Option<String> {
+    let name = path.file_name()?.to_string_lossy();
+    for suffix in [".prediction", ".attempt", ".owner"] {
+        if let Some(base) = name.strip_suffix(suffix) {
+            return Some(base.to_string());
+        }
+    }
+    Some(name.into_owned())
+}
+
+fn read_flight_groups(cache_dir: &Path) -> Result<BTreeMap<String, FlightGroup>> {
+    let dir = flight_dir(cache_dir);
+    let entries = match std::fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+        Err(error) => {
+            return Err(error).wrap_err_with(|| format!("failed to read {}", dir.display()));
+        }
+    };
+    let mut groups: BTreeMap<String, FlightGroup> = BTreeMap::new();
+    for entry in entries {
+        let entry = entry?;
+        let path = entry.path();
+        let Ok(metadata) = entry.metadata() else {
+            continue;
+        };
+        if !metadata.is_file() {
+            continue;
+        }
+        let Some(key) = flight_base_key(&path) else {
+            continue;
+        };
+        let kind = flight_suffix_kind(&path).unwrap_or(FlightKind::Base);
+        let modified = metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+        let size = metadata.len();
+        let group = groups.entry(key).or_insert_with(|| FlightGroup {
+            base: None,
+            files: Vec::new(),
+            bytes: 0,
+            last_used: SystemTime::UNIX_EPOCH,
+            removed: false,
+        });
+        if matches!(kind, FlightKind::Base) {
+            group.base = Some(path.clone());
+        }
+        group.bytes = group.bytes.saturating_add(size);
+        group.last_used = group.last_used.max(modified);
+        group.files.push(FlightFile { path, kind, size });
+    }
+    Ok(groups)
+}
+
+/// Measure scheduler flight files, including `.prediction`, `.attempt`, and
+/// `.owner` siblings.
+pub(crate) fn flight_stats(cache_dir: &Path) -> Result<FlightStats> {
+    let groups = read_flight_groups(cache_dir)?;
+    let mut stats = FlightStats::default();
+    for group in groups.values() {
+        if group.base.is_some() {
+            stats.bases += 1;
+        }
+        stats.files += group.files.len() as u64;
+        stats.bytes = stats.bytes.saturating_add(group.bytes);
+    }
+    Ok(stats)
+}
+
+/// Drop flight files whose invocations nobody compiles any more, or that
+/// exceed the byte and base caps.
 ///
 /// Run from `mbx gc` beside the store's own collection. Losing a record
 /// costs at most one compilation that would have been a hit; a lock that
 /// cannot be taken belongs to a live compilation and is left alone together
-/// with its record.
-pub(crate) fn prune_flights(cache_dir: &Path) {
-    let dir = cache_dir.join(SCHEDULER_DIR).join(INFLIGHT_DIR);
-    let Ok(entries) = std::fs::read_dir(&dir) else {
-        return;
+/// with its record. A dry run probes existing locks and reports the same
+/// plan without changing files.
+pub(crate) fn prune_flights(
+    cache_dir: &Path,
+    limits: FlightLimits,
+    dry_run: bool,
+) -> Result<FlightPrune> {
+    let mut groups = read_flight_groups(cache_dir)?;
+    let mut remaining = FlightStats::default();
+    for group in groups.values() {
+        if group.base.is_some() {
+            remaining.bases += 1;
+        }
+        remaining.files += group.files.len() as u64;
+        remaining.bytes = remaining.bytes.saturating_add(group.bytes);
+    }
+    let mut prune = FlightPrune {
+        remaining,
+        ..FlightPrune::default()
     };
-    let stale = |path: &Path| {
-        std::fs::metadata(path)
-            .and_then(|metadata| metadata.modified())
+    let now = SystemTime::now();
+    let age_older = |modified: SystemTime| {
+        now.duration_since(modified)
             .ok()
-            .and_then(|modified| modified.elapsed().ok())
-            .is_some_and(|age| age > FLIGHT_MAX_AGE)
+            .is_some_and(|age| age > limits.max_age)
     };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.extension().is_some_and(|extension| {
-            extension == "prediction" || extension == "attempt" || extension == "owner"
-        }) {
-            // Swept with its lock below while the lock exists; on its own it
-            // is a leftover from an interrupted sweep.
-            if stale(&path) && !path.with_extension("").exists() {
-                let _ = std::fs::remove_file(&path);
-            }
-            continue;
-        }
-        let record = record_path(&path);
-        if !stale(&path) || (record.exists() && !stale(&record)) {
-            continue;
-        }
-        let Ok(mut lock) = fslock::LockFile::open(&path) else {
+
+    // Age rule first.
+    let keys: Vec<String> = groups.keys().cloned().collect();
+    for key in &keys {
+        let Some(group) = groups.get(key) else {
             continue;
         };
-        if lock.try_lock().is_ok_and(|taken| taken) {
-            let _ = std::fs::remove_file(&record);
-            let _ = std::fs::remove_file(attempt_path(&path));
-            let _ = std::fs::remove_file(owner_path(&path));
-            // Closed before the removal, because Windows will not delete a
-            // file that is still open anywhere.
-            drop(lock);
-            let _ = std::fs::remove_file(&path);
+        if group.removed || !age_older(group.last_used) {
+            continue;
+        }
+        match try_remove_flight_group(group, dry_run, &mut prune) {
+            FlightAttempt::Removed => {
+                if let Some(group) = groups.get_mut(key) {
+                    group.removed = true;
+                }
+            }
+            FlightAttempt::Active => prune.kept_active += 1,
         }
     }
+
+    // Cap rule second, oldest last-used first. Orphan siblings are only
+    // removed by the age rule, never by a cap.
+    let mut order: Vec<String> = groups
+        .iter()
+        .filter(|(_, group)| !group.removed && group.base.is_some())
+        .map(|(key, _)| key.clone())
+        .collect();
+    order.sort_by_key(|key| groups.get(key).map(|group| group.last_used));
+    if prune.remaining.bases > limits.max_bases as u64 || prune.remaining.bytes > limits.max_bytes {
+        for key in order {
+            if prune.remaining.bases <= limits.max_bases as u64
+                && prune.remaining.bytes <= limits.max_bytes
+            {
+                break;
+            }
+            let Some(group) = groups.get(&key) else {
+                continue;
+            };
+            if group.removed {
+                continue;
+            }
+            match try_remove_flight_group(group, dry_run, &mut prune) {
+                FlightAttempt::Removed => {
+                    if let Some(group) = groups.get_mut(&key) {
+                        group.removed = true;
+                    }
+                }
+                FlightAttempt::Active => prune.kept_active += 1,
+            }
+        }
+    }
+    prune.over_limit =
+        prune.remaining.bases > limits.max_bases as u64 || prune.remaining.bytes > limits.max_bytes;
+    Ok(prune)
+}
+
+enum FlightAttempt {
+    Removed,
+    Active,
+}
+
+fn flight_lock_is_free_for_probe(base: &Path) -> bool {
+    match std::fs::File::open(base) {
+        Ok(file) => match file.try_lock_shared() {
+            Ok(()) => {
+                let _ = file.unlock();
+                true
+            }
+            Err(std::fs::TryLockError::WouldBlock) => false,
+            Err(_) => false,
+        },
+        Err(_) => false,
+    }
+}
+
+fn try_remove_flight_group(
+    group: &FlightGroup,
+    dry_run: bool,
+    prune: &mut FlightPrune,
+) -> FlightAttempt {
+    if group.files.is_empty() {
+        return FlightAttempt::Removed;
+    }
+    if group.base.is_none() {
+        // Orphan siblings: remove only what is old enough, following the
+        // existing interrupted-sweep recovery.
+        let mut removed_files = 0_u64;
+        let mut removed_bytes = 0_u64;
+        for file in &group.files {
+            if dry_run || std::fs::remove_file(&file.path).is_ok() {
+                removed_files += 1;
+                removed_bytes = removed_bytes.saturating_add(file.size);
+            }
+        }
+        prune.removed_files += removed_files;
+        prune.removed_bytes = prune.removed_bytes.saturating_add(removed_bytes);
+        prune.remaining.files = prune.remaining.files.saturating_sub(removed_files);
+        prune.remaining.bytes = prune.remaining.bytes.saturating_sub(removed_bytes);
+        return FlightAttempt::Removed;
+    }
+    let Some(base) = &group.base else {
+        return FlightAttempt::Removed;
+    };
+    let lock = if dry_run {
+        if !flight_lock_is_free_for_probe(base) {
+            return FlightAttempt::Active;
+        }
+        None
+    } else {
+        let Ok(mut lock) = fslock::LockFile::open(base) else {
+            return FlightAttempt::Active;
+        };
+        if !lock.try_lock().is_ok_and(|taken| taken) {
+            return FlightAttempt::Active;
+        }
+        Some(lock)
+    };
+    // Siblings go first, base last. Drop the lock before removing the base,
+    // because Windows will not delete a file that is still open anywhere.
+    let mut siblings: Vec<&FlightFile> = group
+        .files
+        .iter()
+        .filter(|file| !matches!(file.kind, FlightKind::Base))
+        .collect();
+    siblings.sort_by_key(|file| match file.kind {
+        FlightKind::Prediction => 0,
+        FlightKind::Attempt => 1,
+        FlightKind::Owner => 2,
+        FlightKind::Base => 3,
+    });
+    let mut removed_files = 0_u64;
+    let mut removed_bytes = 0_u64;
+    let mut removed_bases = 0_u64;
+    for file in siblings {
+        if dry_run || std::fs::remove_file(&file.path).is_ok() {
+            removed_files += 1;
+            removed_bytes = removed_bytes.saturating_add(file.size);
+        }
+    }
+    drop(lock);
+    if let Some(file) = group
+        .files
+        .iter()
+        .find(|f| matches!(f.kind, FlightKind::Base))
+        && (dry_run || std::fs::remove_file(&file.path).is_ok())
+    {
+        removed_files += 1;
+        removed_bytes = removed_bytes.saturating_add(file.size);
+        removed_bases += 1;
+    }
+    prune.removed_bases += removed_bases;
+    prune.removed_files += removed_files;
+    prune.removed_bytes = prune.removed_bytes.saturating_add(removed_bytes);
+    prune.remaining.bases = prune.remaining.bases.saturating_sub(removed_bases);
+    prune.remaining.files = prune.remaining.files.saturating_sub(removed_files);
+    prune.remaining.bytes = prune.remaining.bytes.saturating_sub(removed_bytes);
+    FlightAttempt::Removed
 }
 
 /// Drop nextest history no test binary has updated for a month.

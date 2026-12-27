@@ -886,23 +886,30 @@ struct RawGc {
     /// Sweep after a build when collection is due.
     #[usage(env = "MBX_GC_AUTO", default = true)]
     auto: bool,
-    /// Size budget for the action store.
+    /// Size budget for the action store, including its metadata.
     ///
-    /// It also caps how much one build downloads from the remote cache. Unlike
-    /// the other size budgets, it cannot be `"none"`.
+    /// The budget covers compiled objects and results plus remaining task
+    /// manifests, locks, compiler records, session streams, build receipts,
+    /// checkout records, and staging. Metadata is trimmed before compiled
+    /// content. It also caps how much one build downloads from the remote
+    /// cache. Unlike the other size budgets, it cannot be `"none"`.
     #[usage(
         env = "MBX_GC_MAX_SIZE",
         default_note = "5% of the cache disk, from 5 GiB to 500 GiB; `gc.max_total_size` when set"
     )]
     max_size: Option<String>,
-    /// Combined size target for the action store, managed targets, and
-    /// incremental state, or `"none"`.
+    /// Combined size target for the action store (including metadata), managed
+    /// targets, learned incremental state, and generated source trees, or
+    /// `"none"`.
     ///
     /// A size such as `50GiB` counts logical bytes across the action store,
-    /// managed targets, learned incremental state, and generated source trees.
-    /// When set, it replaces disk-scaled defaults and caps incremental state and
-    /// generated source trees at 10% of the total, at least 10 GiB but never
-    /// above the total, unless `gc.incremental_max_size` is explicit.
+    /// its metadata, managed targets, learned incremental state, and generated
+    /// source trees. When set, it replaces disk-scaled defaults, caps
+    /// incremental state and generated source trees at 10% of the total, at
+    /// least 10 GiB but never above the total, unless
+    /// `gc.incremental_max_size` is explicit, and narrows the task manifest
+    /// and scheduler flight byte caps to shares of the total. Build-server
+    /// inputs stay outside this total under `gc.build_server_max_size`.
     /// Explicit component limits still apply. Active and protected state may
     /// exceed this target.
     #[usage(env = "MBX_GC_MAX_TOTAL_SIZE")]

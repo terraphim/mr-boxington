@@ -968,11 +968,28 @@ mod tests {
         let after =
             crate::stats::collect(&config.store_dir(), &config.target.root, &config.cache_dir)
                 .unwrap();
-        assert_eq!(before.text(false), after.text(false));
+        // The observation file is still a cache-directory file, so the total
+        // footprint changes even though scheduler statistics ignore it.
+        let without_footprint_total = |text: String| {
+            text.lines()
+                .filter(|line| {
+                    !line.starts_with("cache directory total")
+                        && !line.starts_with("unclassified cache files")
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
         assert_eq!(
-            serde_json::to_value(before).unwrap(),
-            serde_json::to_value(after).unwrap()
+            without_footprint_total(before.text(false)),
+            without_footprint_total(after.text(false))
         );
+        let mut before_json = serde_json::to_value(before).unwrap();
+        let mut after_json = serde_json::to_value(after).unwrap();
+        for key in ["cache_dir_bytes", "total_bytes", "other_bytes"] {
+            before_json["cache"].as_object_mut().unwrap().remove(key);
+            after_json["cache"].as_object_mut().unwrap().remove(key);
+        }
+        assert_eq!(before_json, after_json);
     }
 
     #[test]

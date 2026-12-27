@@ -988,3 +988,37 @@ crates share again.
 <span id="collection-is-approximate"></span>
 For eviction order and what the action-store budget covers, see
 [Collection is approximate](/managed-targets#collection-is-approximate).
+
+## Cache metadata limits {#cache-metadata-limits}
+
+The action-store budget covers compiled content plus metadata. Metadata
+includes task manifests and their locks, compiler records, session streams,
+build receipts, checkout records, and export staging. Scheduler flights under
+`<cache>/scheduler/inflight`, including `.prediction`, `.attempt`, and `.owner`
+siblings, count against `gc.max_total_size` and have their own caps.
+
+| Tree | Age limit | Byte cap | Count cap |
+| --- | --- | --- | --- |
+| Task manifests | 24 hours idle | 1 GiB | 256 files |
+| Scheduler flights | 30 days | 64 MiB | 16,384 bases |
+
+When `gc.max_total_size` is set, the task manifest byte cap narrows to
+`min(1 GiB, max(64 MiB, total / 8))`, and the scheduler flight byte cap narrows
+to `min(64 MiB, max(8 MiB, total / 32))`. Age and count caps keep their base
+values.
+
+`mbx gc` trims metadata before compiled content. When a tree is over a byte or
+count cap, the oldest unclaimed or unlocked entries go first. A manifest claimed
+by a live checkout is kept, and so is a manifest whose lock is held. A locked
+scheduler flight is kept. Protected entries can leave a tree over its cap; the
+collector reports `over_limit` and does not force removal. `mbx gc --dry-run`
+probes existing locks and reports the same plan without creating or modifying
+files.
+
+Deleted-workspace build receipts keep the six-hour export grace. Task
+manifests keep the 24-hour idle grace unless a byte or count cap requires
+removal sooner. Build-server inputs stay outside `gc.max_total_size` under
+`gc.build_server_max_size`.
+
+For eviction order and what the action-store budget covers, see
+[Collection is approximate](/managed-targets#collection-is-approximate).

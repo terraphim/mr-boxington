@@ -5,7 +5,7 @@
 
 Summarize the action store, managed targets, and learned incremental state.
 
-The report also counts generated source trees and ends with the combined logical size of all four. On a build server it also shows the inputs other machines sent, which `gc.build_server_max_size` budgets apart from that total.
+The report also counts generated source trees and action-store metadata. `combined_total_bytes` keeps its content-only meaning for compiled objects and results, targets, incremental state, and generated trees. `metadata_bytes` and `scheduler_flight_bytes` show the metadata that `mbx gc` trims before content. `managed_bytes` adds metadata to `combined_total_bytes`, and `cache_dir_bytes` walks the whole cache directory, including build-server inputs. On a build server the report shows the inputs other machines sent, which `gc.build_server_max_size` budgets apart from `combined_total_bytes` and `managed_bytes`. `other_bytes` is any cache directory file outside the managed trees and build-server inputs.
 
 ## Flags
 - **`--json`** — Print a stable machine-readable report.

@@ -1267,11 +1267,11 @@ fn a_combined_budget_shares_unoccupied_store_capacity() {
             "a tighter budget also evicts the newest inactive target"
         );
         assert!(
-            !sweep
+            sweep
                 .lines
                 .iter()
                 .any(|line| line.contains("over gc.max_total_size")),
-            "without protected targets the budget can be met: {:?}",
+            "cache metadata counts against the combined budget too: {:?}",
             sweep.lines
         );
     }

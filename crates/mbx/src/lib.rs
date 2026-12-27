@@ -81,6 +81,7 @@ mod elastic;
 mod embedded_text;
 #[cfg(test)]
 mod filetime_compat;
+mod footprint;
 mod host_cpu;
 mod incremental;
 #[cfg(windows)]

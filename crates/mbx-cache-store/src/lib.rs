@@ -79,6 +79,65 @@ impl Default for SessionRetention {
     }
 }
 
+/// Default byte cap for task manifests.
+const DEFAULT_TASK_MANIFEST_MAX_BYTES: u64 = 1024 * 1024 * 1024;
+/// Default file cap for task manifests.
+const DEFAULT_TASK_MANIFEST_MAX_FILES: usize = 256;
+/// Smallest task manifest byte cap when `gc.max_total_size` narrows it.
+const MIN_TASK_MANIFEST_MAX_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Limits for task manifest collection. `None` disables a limit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TaskManifestRetention {
+    pub max_age: Option<Duration>,
+    pub max_bytes: Option<u64>,
+    pub max_files: Option<usize>,
+}
+
+impl Default for TaskManifestRetention {
+    fn default() -> Self {
+        Self {
+            max_age: Some(TASK_MANIFEST_GRACE),
+            max_bytes: Some(DEFAULT_TASK_MANIFEST_MAX_BYTES),
+            max_files: Some(DEFAULT_TASK_MANIFEST_MAX_FILES),
+        }
+    }
+}
+
+impl TaskManifestRetention {
+    /// Limits narrowed to a share of `gc.max_total_size`.
+    ///
+    /// The byte cap is one eighth of the total, at least 64 MiB, and never
+    /// above the 1 GiB default. Age and file count keep their base values.
+    pub fn for_total_budget(max_total_bytes: Option<u64>) -> Self {
+        let mut retention = Self::default();
+        if let Some(total) = max_total_bytes {
+            let share = (total / 8).max(MIN_TASK_MANIFEST_MAX_BYTES);
+            retention.max_bytes = Some(share.min(DEFAULT_TASK_MANIFEST_MAX_BYTES));
+        }
+        retention
+    }
+}
+
+/// Full-store budget and retention for one store GC pass.
+#[derive(Debug, Clone, Copy)]
+pub struct GcLimits {
+    /// Maximum content plus remaining metadata after this pass.
+    pub max_store_bytes: u64,
+    pub manifests: TaskManifestRetention,
+    pub sessions: SessionRetention,
+}
+
+impl Default for GcLimits {
+    fn default() -> Self {
+        Self {
+            max_store_bytes: u64::MAX,
+            manifests: TaskManifestRetention::default(),
+            sessions: SessionRetention::default(),
+        }
+    }
+}
+
 /// How long a checkout's claim outlives the last build that renewed it.
 ///
 /// Existence alone is not enough to keep a claim alive. An identity covers one
@@ -110,6 +169,190 @@ impl StoreStats {
     }
 }
 
+/// Metadata trees inside the action store.
+///
+/// Bytes are logical file lengths. Directories and filesystem blocks are not
+/// counted.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct MetadataFootprint {
+    pub task_manifests: u64,
+    pub task_manifest_bytes: u64,
+    pub task_manifest_locks: u64,
+    pub task_manifest_lock_bytes: u64,
+    pub compiler_records: u64,
+    pub compiler_record_bytes: u64,
+    pub session_streams: u64,
+    pub session_stream_bytes: u64,
+    pub build_receipts: u64,
+    pub build_receipt_bytes: u64,
+    pub checkout_records: u64,
+    pub checkout_record_bytes: u64,
+    pub staging_bytes: u64,
+    pub other_bytes: u64,
+}
+
+impl MetadataFootprint {
+    /// Total metadata bytes in the action store.
+    pub fn total_bytes(&self) -> u64 {
+        self.task_manifest_bytes
+            .saturating_add(self.task_manifest_lock_bytes)
+            .saturating_add(self.compiler_record_bytes)
+            .saturating_add(self.session_stream_bytes)
+            .saturating_add(self.build_receipt_bytes)
+            .saturating_add(self.checkout_record_bytes)
+            .saturating_add(self.staging_bytes)
+            .saturating_add(self.other_bytes)
+    }
+}
+
+/// Complete action-store footprint.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct StoreFootprint {
+    pub objects: u64,
+    pub object_bytes: u64,
+    pub action_results: u64,
+    pub action_result_bytes: u64,
+    pub metadata: MetadataFootprint,
+}
+
+impl StoreFootprint {
+    /// CAS objects plus action results.
+    pub fn content_bytes(&self) -> u64 {
+        self.object_bytes.saturating_add(self.action_result_bytes)
+    }
+
+    /// Content plus metadata. This is the number the total budget uses.
+    pub fn total_bytes(&self) -> u64 {
+        self.content_bytes()
+            .saturating_add(self.metadata.total_bytes())
+    }
+}
+
+/// Measure content and metadata in the action store.
+///
+/// # Errors
+/// Returns an error when a managed tree cannot be read.
+pub fn footprint(store: &Path) -> Result<StoreFootprint> {
+    let mut footprint = StoreFootprint::default();
+    for entry in walk_files(store)? {
+        let relative = entry.path.strip_prefix(store).unwrap_or(&entry.path);
+        match classify_store_path(relative) {
+            StoreBucket::Object => {
+                footprint.objects += 1;
+                footprint.object_bytes = footprint.object_bytes.saturating_add(entry.size);
+            }
+            StoreBucket::ActionResult => {
+                footprint.action_results += 1;
+                footprint.action_result_bytes =
+                    footprint.action_result_bytes.saturating_add(entry.size);
+            }
+            StoreBucket::TaskManifest => {
+                footprint.metadata.task_manifests += 1;
+                footprint.metadata.task_manifest_bytes = footprint
+                    .metadata
+                    .task_manifest_bytes
+                    .saturating_add(entry.size);
+            }
+            StoreBucket::TaskManifestLock => {
+                footprint.metadata.task_manifest_locks += 1;
+                footprint.metadata.task_manifest_lock_bytes = footprint
+                    .metadata
+                    .task_manifest_lock_bytes
+                    .saturating_add(entry.size);
+            }
+            StoreBucket::CompilerRecord => {
+                footprint.metadata.compiler_records += 1;
+                footprint.metadata.compiler_record_bytes = footprint
+                    .metadata
+                    .compiler_record_bytes
+                    .saturating_add(entry.size);
+            }
+            StoreBucket::SessionStream => {
+                footprint.metadata.session_streams += 1;
+                footprint.metadata.session_stream_bytes = footprint
+                    .metadata
+                    .session_stream_bytes
+                    .saturating_add(entry.size);
+            }
+            StoreBucket::BuildReceipt => {
+                footprint.metadata.build_receipts += 1;
+                footprint.metadata.build_receipt_bytes = footprint
+                    .metadata
+                    .build_receipt_bytes
+                    .saturating_add(entry.size);
+            }
+            StoreBucket::CheckoutRecord => {
+                footprint.metadata.checkout_records += 1;
+                footprint.metadata.checkout_record_bytes = footprint
+                    .metadata
+                    .checkout_record_bytes
+                    .saturating_add(entry.size);
+            }
+            StoreBucket::Staging => {
+                footprint.metadata.staging_bytes =
+                    footprint.metadata.staging_bytes.saturating_add(entry.size);
+            }
+            StoreBucket::Other => {
+                footprint.metadata.other_bytes =
+                    footprint.metadata.other_bytes.saturating_add(entry.size);
+            }
+        }
+    }
+    Ok(footprint)
+}
+
+/// Measure metadata trees in the action store.
+///
+/// # Errors
+/// Returns an error when a managed tree cannot be read.
+pub fn metadata_footprint(store: &Path) -> Result<MetadataFootprint> {
+    Ok(footprint(store)?.metadata)
+}
+
+enum StoreBucket {
+    Object,
+    ActionResult,
+    TaskManifest,
+    TaskManifestLock,
+    CompilerRecord,
+    SessionStream,
+    BuildReceipt,
+    CheckoutRecord,
+    Staging,
+    Other,
+}
+
+fn classify_store_path(relative: &Path) -> StoreBucket {
+    let owned: Vec<String> = relative
+        .components()
+        .map(|component| component.as_os_str().to_string_lossy().into_owned())
+        .collect();
+    let parts: Vec<&str> = owned.iter().map(String::as_str).collect();
+    match parts.as_slice() {
+        ["cas", "v1", ..] => StoreBucket::Object,
+        ["action-results", "v1", ..] => StoreBucket::ActionResult,
+        ["task-manifests", "v1", "locks", ..] => StoreBucket::TaskManifestLock,
+        ["task-manifests", "v1", file] => {
+            let is_manifest = file
+                .strip_suffix(".bin")
+                .or_else(|| file.strip_suffix(".json"))
+                .is_some_and(is_task_identity);
+            if is_manifest {
+                StoreBucket::TaskManifest
+            } else {
+                StoreBucket::Other
+            }
+        }
+        ["task-manifests", "v1", ..] => StoreBucket::Other,
+        ["task-manifests", "compilers", "v1", ..] => StoreBucket::CompilerRecord,
+        ["sessions", "v1", ..] => StoreBucket::SessionStream,
+        ["build-receipts", "v1", ..] => StoreBucket::BuildReceipt,
+        ["checkouts", "v1", ..] => StoreBucket::CheckoutRecord,
+        ["import-staging", ..] | ["remote", ..] => StoreBucket::Staging,
+        _ => StoreBucket::Other,
+    }
+}
+
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct GcOutcome {
     pub removed_objects: u64,
@@ -119,11 +362,21 @@ pub struct GcOutcome {
     /// are counted in `removed_bytes` but not in `remaining_bytes`, because
     /// manifests are not cache content.
     pub removed_task_manifests: u64,
+    /// Bytes of removed task manifests.
+    pub removed_task_manifest_bytes: u64,
     /// Event streams dropped on age or count. These bytes are not included in
     /// `remaining_bytes` because session history is not cache content.
     pub removed_session_streams: u64,
     pub removed_bytes: u64,
+    /// Remaining cache content only, kept for compatibility.
     pub remaining_bytes: u64,
+    /// Remaining task manifests and their bytes.
+    pub remaining_task_manifests: u64,
+    pub remaining_task_manifest_bytes: u64,
+    /// All remaining metadata bytes in the action store.
+    pub remaining_metadata_bytes: u64,
+    /// Remaining content plus metadata in the action store.
+    pub remaining_store_bytes: u64,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1404,14 +1657,61 @@ fn require_parsed_object(
     Ok(path)
 }
 
-#[derive(Default)]
-struct ManifestPrune {
-    removed_manifests: u64,
-    removed_bytes: u64,
+/// Result of one task manifest collection pass.
+///
+/// This extends the private `ManifestPrune` that `v2.6.1` used. Counts and
+/// bytes describe manifests, locks, and compiler records separately.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ManifestPrune {
+    pub removed_manifests: u64,
+    pub removed_bytes: u64,
+    pub removed_locks: u64,
+    pub removed_lock_bytes: u64,
+    pub removed_compiler_records: u64,
+    pub removed_compiler_record_bytes: u64,
+    pub remaining_manifests: u64,
+    pub remaining_bytes: u64,
+    pub protected_manifests: u64,
+    pub protected_bytes: u64,
+    pub over_limit: bool,
 }
 
-/// Drop prediction manifests, and their locks, for identities no live checkout
-/// claims.
+struct ManifestEntry {
+    identity: String,
+    path: PathBuf,
+    size: u64,
+    modified: SystemTime,
+}
+
+enum ManifestAttempt {
+    Removed,
+    Locked,
+    Gone,
+}
+
+/// Collect task manifests, idle locks, and compiler records under age, byte,
+/// and file limits.
+///
+/// This extends the existing task manifest prune and keeps the 24-hour idle
+/// grace from upstream #852. Live-claimed manifests and held locks are kept.
+/// Unclaimed, unlocked manifests are removed oldest-first when over a limit.
+/// Orphan locks and compiler records follow the age rule. Dry run probes
+/// existing locks but does not create, truncate, or delete files.
+///
+/// # Errors
+/// Returns an error when the manifest directory cannot be read or a real
+/// removal fails for a reason other than a concurrent change.
+pub fn prune_task_manifests_to_limits(
+    store: &Path,
+    retention: TaskManifestRetention,
+    dry_run: bool,
+) -> Result<ManifestPrune> {
+    let checkouts = scan_checkouts(store)?;
+    prune_task_manifests(store, &checkouts.live_identities, retention, dry_run)
+}
+
+/// Drop prediction manifests, and their locks and compiler records, for
+/// identities no live checkout claims.
 ///
 /// A manifest has one file per task identity and nothing else removes it, so
 /// without this the directory only grows: a manifest can reach 15 MiB and every
@@ -1419,19 +1719,18 @@ struct ManifestPrune {
 /// unclaimed identities, so removing one changes no eviction decision; the
 /// worst it costs is a cold prefetch the next time that identity is built.
 ///
-/// A file younger than [`TASK_MANIFEST_GRACE`] is kept, and so is any manifest
-/// or lock another process holds.
-///
-/// This is housekeeping beside the size budget, so a failure is logged and the
-/// sweep carries on to the eviction that follows it.
-fn prune_task_manifests(store: &Path, live: &BTreeSet<String>, dry_run: bool) -> ManifestPrune {
+/// A file younger than the age limit is kept unless the directory is over a
+/// byte or file limit. Any manifest or lock another process holds is kept.
+fn prune_task_manifests(
+    store: &Path,
+    live: &BTreeSet<String>,
+    retention: TaskManifestRetention,
+    dry_run: bool,
+) -> Result<ManifestPrune> {
     let mut prune = ManifestPrune::default();
     let root = store.join(TASK_MANIFESTS_DIR);
-    let mut removed = BTreeSet::new();
-    let manifests = read_dir_or_empty(&root).unwrap_or_else(|error| {
-        log::warn!("could not list task manifests: {error}");
-        Vec::new()
-    });
+    let manifests = read_dir_or_empty(&root)?;
+    let mut entries = Vec::new();
     for entry in manifests {
         let name = entry.file_name().to_string_lossy().into_owned();
         let Some(identity) = name
@@ -1440,110 +1739,273 @@ fn prune_task_manifests(store: &Path, live: &BTreeSet<String>, dry_run: bool) ->
         else {
             continue;
         };
-        if !is_task_identity(identity) || live.contains(identity) {
+        if !is_task_identity(identity) {
             continue;
         }
         let Ok(metadata) = entry.metadata() else {
             continue;
         };
-        if !metadata.is_file() || !task_manifest_is_idle(&metadata) {
+        if !metadata.is_file() {
             continue;
         }
-        let lock_path = task_manifest_lock_path(store, identity);
-        if dry_run {
-            // A real run skips a manifest whose lock is held, so the preview
-            // does too. A lock that does not exist yet is free, and probing
-            // must not create it.
-            if lock_path.exists() && claim_task_manifest_lock(&lock_path).is_none() {
+        entries.push(ManifestEntry {
+            identity: identity.to_string(),
+            path: entry.path(),
+            size: metadata.len(),
+            modified: metadata.modified().unwrap_or(UNIX_EPOCH),
+        });
+    }
+    entries.sort_by(|left, right| {
+        left.modified
+            .cmp(&right.modified)
+            .then_with(|| left.identity.cmp(&right.identity))
+    });
+    let initial_files = entries.len() as u64;
+    let initial_bytes: u64 = entries.iter().map(|entry| entry.size).sum();
+    let grace = retention.max_age.unwrap_or(TASK_MANIFEST_GRACE);
+    let now = SystemTime::now();
+    let mut removed = BTreeSet::new();
+    let mut protected: BTreeMap<String, u64> = BTreeMap::new();
+
+    // Age rule first, preserving the upstream #852 24-hour idle grace.
+    if let Some(max_age) = retention.max_age {
+        for entry in &entries {
+            if live.contains(&entry.identity) {
+                protected.insert(entry.identity.clone(), entry.size);
                 continue;
             }
-            prune.removed_manifests += 1;
-            prune.removed_bytes += metadata.len();
-            continue;
-        }
-        // Held across the removal so a build merging into this manifest finishes
-        // first, and one that starts afterwards writes a fresh file.
-        let Some(guard) = claim_task_manifest_lock(&lock_path) else {
-            continue;
-        };
-        // A merge that finished between the check above and the lock replaced
-        // the file with a fresh one, so look again before deleting.
-        let Ok(metadata) = std::fs::metadata(entry.path()) else {
-            continue;
-        };
-        if !metadata.is_file() || !task_manifest_is_idle(&metadata) {
-            continue;
-        }
-        match remove(&entry.path()) {
-            Ok(Removal::Removed) => {
-                // Its compiler record describes this manifest, so it goes too,
-                // under the same lock, once no manifest file remains for it.
-                if !task_manifest_exists(store, identity) {
-                    if let Ok(record) = mbx_cache_core::compiler_record_path(store, identity) {
-                        let _ = std::fs::remove_file(record);
-                    }
-                    removed.insert(identity.to_string());
-                }
-                prune.removed_manifests += 1;
-                prune.removed_bytes += metadata.len();
+            let old = now
+                .duration_since(entry.modified)
+                .ok()
+                .is_some_and(|age| age > max_age);
+            if !old {
+                continue;
             }
-            Ok(_) => {}
-            Err(error) => log::warn!("could not remove task manifest {name}: {error}"),
+            match try_remove_manifest(store, entry, &mut prune, &mut removed, dry_run)? {
+                ManifestAttempt::Removed => {}
+                ManifestAttempt::Locked => {
+                    protected.insert(entry.identity.clone(), entry.size);
+                }
+                ManifestAttempt::Gone => {}
+            }
         }
-        drop(guard);
-        if removed.contains(identity) {
-            let _ = std::fs::remove_file(&lock_path);
+    }
+
+    // Byte and file caps come second. They can remove a young unclaimed
+    // manifest, but never a live-claimed one or one whose lock is held.
+    let max_bytes = retention.max_bytes.unwrap_or(u64::MAX);
+    let max_files = retention.max_files.unwrap_or(usize::MAX);
+    let mut remaining_files = initial_files.saturating_sub(prune.removed_manifests);
+    let mut remaining_bytes = initial_bytes.saturating_sub(prune.removed_bytes);
+    if remaining_files > max_files as u64 || remaining_bytes > max_bytes {
+        for entry in &entries {
+            if remaining_files <= max_files as u64 && remaining_bytes <= max_bytes {
+                break;
+            }
+            if removed.contains(&entry.identity) {
+                continue;
+            }
+            if live.contains(&entry.identity) {
+                protected.insert(entry.identity.clone(), entry.size);
+                continue;
+            }
+            match try_remove_manifest(store, entry, &mut prune, &mut removed, dry_run)? {
+                ManifestAttempt::Removed => {
+                    remaining_files = remaining_files.saturating_sub(1);
+                    remaining_bytes = remaining_bytes.saturating_sub(entry.size);
+                }
+                ManifestAttempt::Locked => {
+                    protected.insert(entry.identity.clone(), entry.size);
+                }
+                ManifestAttempt::Gone => {}
+            }
         }
     }
 
     // A lock outlives its manifest, so the directory holds one per identity
     // that ever built, including ones whose manifest this or an earlier sweep
     // removed. Records go first, since they take those locks too.
-    if !dry_run {
-        prune_compiler_records(store, live);
-        let locks = read_dir_or_empty(&root.join("locks")).unwrap_or_else(|error| {
-            log::warn!("could not list task manifest locks: {error}");
-            Vec::new()
-        });
-        for entry in locks {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            let Some(identity) = name.strip_suffix(".lock") else {
-                continue;
-            };
-            if !is_task_identity(identity)
-                || live.contains(identity)
-                || task_manifest_exists(store, identity)
-            {
-                continue;
-            }
-            let idle = entry
-                .metadata()
-                .is_ok_and(|metadata| metadata.is_file() && task_manifest_is_idle(&metadata));
-            if idle && let Some(guard) = claim_task_manifest_lock(&entry.path()) {
-                drop(guard);
-                let _ = std::fs::remove_file(entry.path());
-            }
+    prune_compiler_records(store, live, &removed, grace, dry_run, &mut prune);
+    let locks = read_dir_or_empty(&root.join("locks"))?;
+    for entry in locks {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Some(identity) = name.strip_suffix(".lock") else {
+            continue;
+        };
+        if !is_task_identity(identity)
+            || live.contains(identity)
+            || removed.contains(identity)
+            || task_manifest_exists(store, identity)
+        {
+            continue;
         }
+        let Ok(metadata) = entry.metadata() else {
+            continue;
+        };
+        if !metadata.is_file() || !older_than(&metadata, grace, now) {
+            continue;
+        }
+        let lock_path = entry.path();
+        if dry_run {
+            if !lock_is_free_for_probe(&lock_path) {
+                continue;
+            }
+            prune.removed_locks += 1;
+            prune.removed_lock_bytes = prune.removed_lock_bytes.saturating_add(metadata.len());
+            continue;
+        }
+        let Some(guard) = claim_task_manifest_lock(&lock_path) else {
+            continue;
+        };
+        let idle = std::fs::metadata(&lock_path)
+            .is_ok_and(|metadata| metadata.is_file() && older_than(&metadata, grace, now));
+        if idle
+            && !task_manifest_exists(store, identity)
+            && let Ok(Removal::Removed) = remove(&lock_path)
+        {
+            prune.removed_locks += 1;
+            prune.removed_lock_bytes = prune.removed_lock_bytes.saturating_add(metadata.len());
+        }
+        drop(guard);
     }
-    prune
+
+    prune.remaining_manifests = initial_files.saturating_sub(prune.removed_manifests);
+    prune.remaining_bytes = initial_bytes.saturating_sub(prune.removed_bytes);
+    prune.protected_manifests = protected.len() as u64;
+    prune.protected_bytes = protected.values().copied().sum();
+    prune.over_limit =
+        prune.remaining_manifests > max_files as u64 || prune.remaining_bytes > max_bytes;
+    Ok(prune)
 }
 
-/// Drop the compiler record of every identity no live checkout claims and no
-/// manifest remains for.
+/// Whether a lock file is free, probed without creating or modifying it.
 ///
-/// A record says which compilers recorded a manifest's predictions, so it is
-/// worth nothing once the manifest is gone. A manifest this sweep removes
-/// takes its record with it; this finds the rest. A build writes its record under
-/// the manifest's lock after committing the manifest, so the record is looked
-/// at again under that lock: one a build has just written, or a manifest it
-/// has just committed, keeps it. Records are a few hundred bytes and are not
-/// counted in what a sweep frees.
-fn prune_compiler_records(store: &Path, live: &BTreeSet<String>) {
+/// A missing lock file is free. An existing one is opened read-only and a
+/// shared lock is tried, so the probe neither creates the file nor changes
+/// its modification time.
+fn lock_is_free_for_probe(path: &Path) -> bool {
+    if !path.exists() {
+        return true;
+    }
+    match std::fs::File::open(path) {
+        Ok(file) => match file.try_lock_shared() {
+            Ok(()) => {
+                let _ = file.unlock();
+                true
+            }
+            Err(std::fs::TryLockError::WouldBlock) => false,
+            Err(_) => true,
+        },
+        Err(_) => false,
+    }
+}
+
+fn older_than(metadata: &std::fs::Metadata, age: Duration, now: SystemTime) -> bool {
+    metadata
+        .modified()
+        .ok()
+        .and_then(|modified| now.duration_since(modified).ok())
+        .is_some_and(|elapsed| elapsed > age)
+}
+
+fn try_remove_manifest(
+    store: &Path,
+    entry: &ManifestEntry,
+    prune: &mut ManifestPrune,
+    removed: &mut BTreeSet<String>,
+    dry_run: bool,
+) -> Result<ManifestAttempt> {
+    let lock_path = task_manifest_lock_path(store, &entry.identity);
+    if dry_run {
+        // A real run skips a manifest whose lock is held, so the preview does
+        // too. A lock that does not exist yet is free, and probing must not
+        // create or modify it.
+        if !lock_is_free_for_probe(&lock_path) {
+            return Ok(ManifestAttempt::Locked);
+        }
+        prune.removed_manifests += 1;
+        prune.removed_bytes += entry.size;
+        prune.removed_locks += 1;
+        if let Ok(metadata) = std::fs::metadata(&lock_path) {
+            prune.removed_lock_bytes = prune.removed_lock_bytes.saturating_add(metadata.len());
+        }
+        if let Ok(record) = mbx_cache_core::compiler_record_path(store, &entry.identity)
+            && let Ok(metadata) = std::fs::metadata(record)
+        {
+            prune.removed_compiler_records += 1;
+            prune.removed_compiler_record_bytes = prune
+                .removed_compiler_record_bytes
+                .saturating_add(metadata.len());
+        }
+        removed.insert(entry.identity.clone());
+        return Ok(ManifestAttempt::Removed);
+    }
+    // Held across the removal so a build merging into this manifest finishes
+    // first, and one that starts afterwards writes a fresh file.
+    let Some(guard) = claim_task_manifest_lock(&lock_path) else {
+        return Ok(ManifestAttempt::Locked);
+    };
+    // A merge that finished between the scan and the lock replaced the file
+    // with a fresh one, so look again before deleting.
+    let Ok(metadata) = std::fs::metadata(&entry.path) else {
+        return Ok(ManifestAttempt::Gone);
+    };
+    if !metadata.is_file() {
+        return Ok(ManifestAttempt::Gone);
+    }
+    match remove(&entry.path) {
+        Ok(Removal::Removed) => {
+            prune.removed_manifests += 1;
+            prune.removed_bytes += metadata.len();
+            // Its compiler record describes this manifest, so it goes too,
+            // under the same lock, once no manifest file remains for it.
+            if !task_manifest_exists(store, &entry.identity) {
+                if let Ok(record) = mbx_cache_core::compiler_record_path(store, &entry.identity)
+                    && let Ok(metadata) = std::fs::metadata(&record)
+                    && std::fs::remove_file(&record).is_ok()
+                {
+                    prune.removed_compiler_records += 1;
+                    prune.removed_compiler_record_bytes = prune
+                        .removed_compiler_record_bytes
+                        .saturating_add(metadata.len());
+                }
+                removed.insert(entry.identity.clone());
+            }
+            drop(guard);
+            if removed.contains(&entry.identity) {
+                match std::fs::metadata(&lock_path) {
+                    Ok(metadata) if std::fs::remove_file(&lock_path).is_ok() => {
+                        prune.removed_locks += 1;
+                        prune.removed_lock_bytes =
+                            prune.removed_lock_bytes.saturating_add(metadata.len());
+                    }
+                    _ => {}
+                }
+            }
+            Ok(ManifestAttempt::Removed)
+        }
+        Ok(_) => Ok(ManifestAttempt::Gone),
+        Err(error) => {
+            log::warn!("could not remove task manifest {}: {error}", entry.identity);
+            Ok(ManifestAttempt::Gone)
+        }
+    }
+}
+
+fn prune_compiler_records(
+    store: &Path,
+    live: &BTreeSet<String>,
+    removed: &BTreeSet<String>,
+    grace: Duration,
+    dry_run: bool,
+    prune: &mut ManifestPrune,
+) {
     let root = mbx_cache_core::compiler_record_dir(store);
     let records = read_dir_or_empty(&root).unwrap_or_else(|error| {
         log::warn!("could not list compiler records: {error}");
         Vec::new()
     });
+    let now = SystemTime::now();
     for entry in records {
         let name = entry.file_name().to_string_lossy().into_owned();
         let Some(identity) = name.strip_suffix(".json") else {
@@ -1551,37 +2013,47 @@ fn prune_compiler_records(store: &Path, live: &BTreeSet<String>) {
         };
         if !is_task_identity(identity)
             || live.contains(identity)
+            || removed.contains(identity)
             || task_manifest_exists(store, identity)
         {
             continue;
         }
-        let idle = |path: &Path| {
-            std::fs::metadata(path)
-                .is_ok_and(|metadata| metadata.is_file() && task_manifest_is_idle(&metadata))
+        let Ok(metadata) = entry.metadata() else {
+            continue;
         };
-        if !idle(&entry.path()) {
+        if !metadata.is_file() || !older_than(&metadata, grace, now) {
             continue;
         }
         let lock_path = task_manifest_lock_path(store, identity);
+        if dry_run {
+            if !lock_is_free_for_probe(&lock_path) {
+                continue;
+            }
+            prune.removed_compiler_records += 1;
+            prune.removed_compiler_record_bytes = prune
+                .removed_compiler_record_bytes
+                .saturating_add(metadata.len());
+            continue;
+        }
         let Some(guard) = claim_task_manifest_lock(&lock_path) else {
             continue;
         };
-        if idle(&entry.path()) && !task_manifest_exists(store, identity) {
-            let _ = std::fs::remove_file(entry.path());
+        let idle = std::fs::metadata(entry.path())
+            .is_ok_and(|metadata| metadata.is_file() && older_than(&metadata, grace, now));
+        if idle
+            && !task_manifest_exists(store, identity)
+            && let Ok(Removal::Removed) = remove(&entry.path())
+        {
+            prune.removed_compiler_records += 1;
+            prune.removed_compiler_record_bytes = prune
+                .removed_compiler_record_bytes
+                .saturating_add(metadata.len());
         }
         // The lock stays: a build may already be waiting on it, and one that
         // then made a fresh lock would not exclude it. The lock sweep removes
         // it once it is idle.
         drop(guard);
     }
-}
-
-fn task_manifest_is_idle(metadata: &std::fs::Metadata) -> bool {
-    metadata
-        .modified()
-        .ok()
-        .and_then(|at| SystemTime::now().duration_since(at).ok())
-        .is_some_and(|age| age > TASK_MANIFEST_GRACE)
 }
 
 /// The lock on a task manifest, if nothing else holds it.
@@ -2232,9 +2704,10 @@ fn checkout_record_path(store: &Path, identity: &str, workspace_root: &Path) -> 
 pub fn gc(store: &Path, max_bytes: u64) -> Result<GcOutcome> {
     gc_with_mode(
         store,
-        max_bytes,
+        Budget::Content(max_bytes),
         false,
         HashSet::new(),
+        TaskManifestRetention::default(),
         SessionRetention::default(),
     )
 }
@@ -2243,9 +2716,10 @@ pub fn gc(store: &Path, max_bytes: u64) -> Result<GcOutcome> {
 pub fn gc_dry_run(store: &Path, max_bytes: u64) -> Result<GcOutcome> {
     gc_with_mode(
         store,
-        max_bytes,
+        Budget::Content(max_bytes),
         true,
         HashSet::new(),
+        TaskManifestRetention::default(),
         SessionRetention::default(),
     )
 }
@@ -2256,7 +2730,14 @@ pub fn gc_with_sessions(
     max_bytes: u64,
     sessions: SessionRetention,
 ) -> Result<GcOutcome> {
-    gc_with_mode(store, max_bytes, false, HashSet::new(), sessions)
+    gc_with_mode(
+        store,
+        Budget::Content(max_bytes),
+        false,
+        HashSet::new(),
+        TaskManifestRetention::default(),
+        sessions,
+    )
 }
 
 /// Report collection with explicit session event retention limits.
@@ -2265,7 +2746,35 @@ pub fn gc_dry_run_with_sessions(
     max_bytes: u64,
     sessions: SessionRetention,
 ) -> Result<GcOutcome> {
-    gc_with_mode(store, max_bytes, true, HashSet::new(), sessions)
+    gc_with_mode(
+        store,
+        Budget::Content(max_bytes),
+        true,
+        HashSet::new(),
+        TaskManifestRetention::default(),
+        sessions,
+    )
+}
+
+/// Run store collection with a total store budget.
+///
+/// The existing #1218 deleted-workspace receipt prune runs first on a real
+/// sweep. Task manifests, idle locks, compiler records, and session streams
+/// are trimmed next. The remaining budget is then available to CAS objects
+/// and action results. Build-server inputs stay outside this function and
+/// outside `gc.max_total_size`.
+///
+/// # Errors
+/// Returns an error when the store cannot be read or eviction fails.
+pub fn gc_with_limits(store: &Path, limits: GcLimits, dry_run: bool) -> Result<GcOutcome> {
+    gc_with_mode(
+        store,
+        Budget::Store(limits.max_store_bytes),
+        dry_run,
+        HashSet::new(),
+        limits.manifests,
+        limits.sessions,
+    )
 }
 
 /// How long a result recorded for an export group stays through
@@ -2478,14 +2987,24 @@ pub fn gc_for_free_space(
 ) -> Result<FreeSpaceOutcome> {
     collect(
         store,
-        max_bytes,
+        Budget::Content(max_bytes),
         false,
         HashSet::new(),
+        TaskManifestRetention::default(),
         sessions,
         PendingExports::KeepRecent {
             now: SystemTime::now(),
         },
     )
+}
+
+/// Which budget a collection applies to store content.
+#[derive(Debug, Clone, Copy)]
+enum Budget {
+    /// Content-only budget, used by the existing content wrappers.
+    Content(u64),
+    /// Total store budget covering content plus remaining metadata.
+    Store(u64),
 }
 
 /// How a collection treats results an export group has not exported yet.
@@ -2517,16 +3036,18 @@ thread_local! {
 /// they are treated as gone, so the two plans describe one collection.
 fn gc_with_mode(
     store: &Path,
-    max_bytes: u64,
+    budget: Budget,
     dry_run: bool,
     already_removed: HashSet<PathBuf>,
+    manifests: TaskManifestRetention,
     sessions: SessionRetention,
 ) -> Result<GcOutcome> {
     collect(
         store,
-        max_bytes,
+        budget,
         dry_run,
         already_removed,
+        manifests,
         sessions,
         PendingExports::EvictLast,
     )
@@ -2598,9 +3119,10 @@ fn prune_workspace_receipts(store: &Path) {
 
 fn collect(
     store: &Path,
-    max_bytes: u64,
+    budget: Budget,
     dry_run: bool,
     already_removed: HashSet<PathBuf>,
+    manifest_retention: TaskManifestRetention,
     sessions: SessionRetention,
     pending: PendingExports,
 ) -> Result<FreeSpaceOutcome> {
@@ -2635,6 +3157,12 @@ fn collect(
     if !dry_run {
         prune_workspace_receipts(store);
     }
+    let stale_record_bytes: u64 = checkouts
+        .stale_records
+        .iter()
+        .filter_map(|path| std::fs::metadata(path).ok())
+        .map(|metadata| metadata.len())
+        .sum();
     for path in &checkouts.stale_records {
         if dry_run || matches!(remove(path)?, Removal::Removed) {
             outcome.removed_checkout_records += 1;
@@ -2646,17 +3174,56 @@ fn collect(
         }
     }
 
-    let manifests = prune_task_manifests(store, &checkouts.live_identities, dry_run);
+    let manifests = match prune_task_manifests(
+        store,
+        &checkouts.live_identities,
+        manifest_retention,
+        dry_run,
+    ) {
+        Ok(manifests) => manifests,
+        Err(error) => {
+            log::warn!("could not prune task manifests: {error}");
+            ManifestPrune::default()
+        }
+    };
     outcome.removed_task_manifests += manifests.removed_manifests;
+    outcome.removed_task_manifest_bytes += manifests.removed_bytes;
     outcome.removed_bytes += manifests.removed_bytes;
 
+    // Session history and abandoned staging are trimmed before the remaining
+    // metadata is measured, so a total store budget sees what survives them.
+    let session_prune = prune_sessions(store, dry_run, sessions)?;
+    outcome.removed_session_streams += session_prune.removed_streams;
+    outcome.removed_bytes += session_prune.removed_bytes;
+    prune_import_staging(store, dry_run);
+    let removed_staging_bytes = prune_remote_staging(store, dry_run);
+    outcome.removed_bytes = outcome.removed_bytes.saturating_add(removed_staging_bytes);
+
+    let mut remaining_metadata = metadata_footprint(store)?.total_bytes();
+    if dry_run {
+        // The preview does not remove files, so discount what it planned to
+        // remove to keep parity with the real pass.
+        let planned = outcome
+            .removed_task_manifest_bytes
+            .saturating_add(manifests.removed_lock_bytes)
+            .saturating_add(manifests.removed_compiler_record_bytes)
+            .saturating_add(session_prune.removed_bytes)
+            .saturating_add(stale_record_bytes)
+            .saturating_add(removed_staging_bytes);
+        remaining_metadata = remaining_metadata.saturating_sub(planned);
+    }
+    let content_budget = match budget {
+        Budget::Content(max_bytes) => max_bytes,
+        Budget::Store(max_store_bytes) => max_store_bytes.saturating_sub(remaining_metadata),
+    };
+
     let mut virtually_removed = already_removed;
-    if live_bytes > max_bytes && (export_run_active || export_lock_probe_failed) {
+    if live_bytes > content_budget && (export_run_active || export_lock_probe_failed) {
         // No receipt names what a running build has produced or restored so
         // far. If one runs or we cannot rule one out, keep all objects.
         kept_export_objects = objects.len() as u64;
         kept_export_bytes = objects.iter().map(|entry| entry.size).sum();
-    } else if live_bytes > max_bytes {
+    } else if live_bytes > content_budget {
         // Reachability costs a read per action result and per output tree, so
         // it is computed only when something is actually about to be evicted.
         // Under budget a sweep stays a directory walk and nothing more.
@@ -2725,7 +3292,7 @@ fn collect(
                 entry.used,
             )
         });
-        let evicted = evict_objects(&objects, &rooted, live_bytes, max_bytes, |path| {
+        let evicted = evict_objects(&objects, &rooted, live_bytes, content_budget, |path| {
             if dry_run {
                 virtually_removed.insert(path.to_path_buf());
                 Ok(Removal::Removed)
@@ -2844,15 +3411,11 @@ fn collect(
         }
     }
 
-    let sessions = prune_sessions(store, dry_run, sessions)?;
-    outcome.removed_session_streams += sessions.removed_streams;
-    outcome.removed_bytes += sessions.removed_bytes;
-    prune_import_staging(store, dry_run);
-    outcome.removed_bytes = outcome
-        .removed_bytes
-        .saturating_add(prune_remote_staging(store, dry_run));
-
     outcome.remaining_bytes = live_bytes;
+    outcome.remaining_task_manifests = manifests.remaining_manifests;
+    outcome.remaining_task_manifest_bytes = manifests.remaining_bytes;
+    outcome.remaining_metadata_bytes = remaining_metadata;
+    outcome.remaining_store_bytes = live_bytes.saturating_add(remaining_metadata);
     Ok(FreeSpaceOutcome {
         collected: outcome,
         kept_export_objects,
@@ -3098,15 +3661,50 @@ pub fn gc_dry_run_after_compilers_with_sessions(
     sessions: SessionRetention,
 ) -> Result<GcOutcome> {
     let (mut stale, planned) = stale_compilers_pass(store, selection, true)?;
-    let budget = gc_with_mode(store, max_bytes, true, planned, sessions)?;
-    stale.removed_objects += budget.removed_objects;
-    stale.removed_action_results += budget.removed_action_results;
-    stale.removed_checkout_records += budget.removed_checkout_records;
-    stale.removed_task_manifests += budget.removed_task_manifests;
-    stale.removed_session_streams += budget.removed_session_streams;
-    stale.removed_bytes += budget.removed_bytes;
-    stale.remaining_bytes = budget.remaining_bytes;
+    let budget = gc_with_mode(
+        store,
+        Budget::Content(max_bytes),
+        true,
+        planned,
+        TaskManifestRetention::default(),
+        sessions,
+    )?;
+    merge_gc_outcome(&mut stale, budget);
     Ok(stale)
+}
+
+/// Report compiler and budget collection against a total store budget.
+pub fn gc_dry_run_after_compilers_with_limits(
+    store: &Path,
+    limits: GcLimits,
+    selection: &CompilerSelection,
+) -> Result<GcOutcome> {
+    let (mut stale, planned) = stale_compilers_pass(store, selection, true)?;
+    let budget = gc_with_mode(
+        store,
+        Budget::Store(limits.max_store_bytes),
+        true,
+        planned,
+        limits.manifests,
+        limits.sessions,
+    )?;
+    merge_gc_outcome(&mut stale, budget);
+    Ok(stale)
+}
+
+fn merge_gc_outcome(total: &mut GcOutcome, outcome: GcOutcome) {
+    total.removed_objects += outcome.removed_objects;
+    total.removed_action_results += outcome.removed_action_results;
+    total.removed_checkout_records += outcome.removed_checkout_records;
+    total.removed_task_manifests += outcome.removed_task_manifests;
+    total.removed_task_manifest_bytes += outcome.removed_task_manifest_bytes;
+    total.removed_session_streams += outcome.removed_session_streams;
+    total.removed_bytes += outcome.removed_bytes;
+    total.remaining_bytes = outcome.remaining_bytes;
+    total.remaining_task_manifests = outcome.remaining_task_manifests;
+    total.remaining_task_manifest_bytes = outcome.remaining_task_manifest_bytes;
+    total.remaining_metadata_bytes = outcome.remaining_metadata_bytes;
+    total.remaining_store_bytes = outcome.remaining_store_bytes;
 }
 
 /// The paths a pass removed, or in a dry run would remove.

@@ -1,6 +1,6 @@
 use super::cache::{
-    GcActionStoreReport, GcBuildServerReport, GcGeneratedReport, GcIncrementalReport, GcReport,
-    GcTargetReport, print_json,
+    GcActionStoreReport, GcBuildServerReport, GcCacheTotalReport, GcGeneratedReport,
+    GcIncrementalReport, GcReport, GcSchedulerReport, GcTargetReport, print_json,
 };
 use crate::build_server::inputs as build_server;
 use crate::config::{Config, RetentionSettings, SweepTriggers};
@@ -75,7 +75,9 @@ pub(super) struct GcArgs {
     /// evict more store objects than the action-store budget requires, and the
     /// preview never lists them.
     /// A preview does not probe rustc's session locks, so it can list a unit
-    /// or session a compiler is still using; a real run keeps them.
+    /// or session a compiler is still using; a real run keeps them. Metadata
+    /// and scheduler flight previews probe existing file locks and report the
+    /// same plan without creating or deleting files.
     #[usage(long)]
     pub(super) dry_run: bool,
     /// Remove every cached Rust result built by this compiler version.
@@ -116,6 +118,9 @@ pub(super) fn run(
     // machines is held to its own. First, so the limits below see the disk
     // it gave back.
     let build_server = collect_build_server_first(config, retention, dry_run);
+    // Scheduler flights are small metadata but count against the combined
+    // budget after they are trimmed to their own caps.
+    let scheduler_prune = collect_scheduler(config, retention, dry_run);
     let mut low_disk = None;
     let store_reserve = occupied_store_budget(config, retention, max_bytes);
     let (incremental_limit, incremental_budget) =
@@ -164,7 +169,8 @@ pub(super) fn run(
     // incremental state: bytes on the disk the limit was set for.
     let reserved_bytes = incremental
         .remaining_bytes
-        .saturating_add(generated.remaining_bytes);
+        .saturating_add(generated.remaining_bytes)
+        .saturating_add(scheduler_prune.remaining.bytes);
     let (target_budget, running_programs) = target_limit(
         config,
         retention,
@@ -207,11 +213,7 @@ pub(super) fn run(
         .filter(|_| accounting_complete)
         .map(|bytes| bytes.saturating_add(reserved_bytes));
     let store_budget = store_budget(retention, max_bytes, non_store_bytes);
-    // Small and never load-bearing: a swept flight costs at most one
-    // compilation that would have been a hit, so it is not part of the
-    // budget arithmetic or the dry run's accounting.
     if !dry_run {
-        crate::scheduler::prune_flights(&config.cache_dir);
         crate::scheduler::prune_test_history(&config.cache_dir);
         prune_probe_records(config);
     }
@@ -220,20 +222,17 @@ pub(super) fn run(
     let compilers_selected = selection.max_age.is_some() || selection.release.is_some();
     let mut named_failure = None;
     let sessions = retention.sessions();
+    let limits = store::GcLimits {
+        max_store_bytes: store_budget,
+        manifests: manifest_retention(retention),
+        sessions,
+    };
     let (outcome, stale_bytes) = match (dry_run, compilers_selected) {
         (true, true) => (
-            store::gc_dry_run_after_compilers_with_sessions(
-                &store,
-                store_budget,
-                &selection,
-                sessions,
-            ),
+            store::gc_dry_run_after_compilers_with_limits(&store, limits, &selection),
             0,
         ),
-        (true, false) => (
-            store::gc_dry_run_with_sessions(&store, store_budget, sessions),
-            0,
-        ),
+        (true, false) => (store::gc_with_limits(&store, limits, true), 0),
         (false, _) => {
             // A failed age-based pass is housekeeping the budget sweep covers.
             // A version the user named is the point of the run: sweep the
@@ -248,7 +247,7 @@ pub(super) fn run(
                 });
             let stale_bytes = stale.removed_bytes;
             (
-                store::gc_with_sessions(&store, store_budget, sessions)
+                store::gc_with_limits(&store, limits, false)
                     .map(|outcome| with_stale_compilers(stale, outcome)),
                 stale_bytes,
             )
@@ -371,13 +370,24 @@ pub(super) fn run(
             build_server_holding(build_server.as_ref(), low_disk.build_server.as_ref()),
         );
     }
+    let remaining_managed_bytes = report_outcome
+        .remaining_store_bytes
+        .saturating_add(final_non_store_bytes.unwrap_or(0));
     if let Some(warning) = total_budget_warning(
         retention,
-        final_non_store_bytes.map(|bytes| report_outcome.remaining_bytes.saturating_add(bytes)),
+        final_non_store_bytes
+            .map(|bytes| report_outcome.remaining_store_bytes.saturating_add(bytes)),
         dry_run,
     ) {
         log::warn!("{warning}");
     }
+    let cache_total = GcCacheTotalReport {
+        remaining_managed_bytes,
+        max_total_bytes: retention.max_total_bytes,
+        over_budget: retention
+            .max_total_bytes
+            .is_some_and(|max| remaining_managed_bytes > max),
+    };
     if json {
         let pruned = pruned?;
         print_json(&GcReport {
@@ -394,9 +404,14 @@ pub(super) fn run(
                 removed_action_results: report_outcome.removed_action_results,
                 removed_checkout_records: report_outcome.removed_checkout_records,
                 removed_task_manifests: report_outcome.removed_task_manifests,
+                removed_task_manifest_bytes: report_outcome.removed_task_manifest_bytes,
                 removed_session_streams: report_outcome.removed_session_streams,
                 removed_bytes: report_outcome.removed_bytes,
                 remaining_bytes: report_outcome.remaining_bytes,
+                remaining_task_manifests: report_outcome.remaining_task_manifests,
+                remaining_task_manifest_bytes: report_outcome.remaining_task_manifest_bytes,
+                remaining_metadata_bytes: report_outcome.remaining_metadata_bytes,
+                remaining_store_bytes: report_outcome.remaining_store_bytes,
             },
             targets: low_disk.target_report(&pruned),
             incremental: merged_incremental_report(&incremental, low_disk.incremental.as_ref()),
@@ -405,12 +420,19 @@ pub(super) fn run(
                 build_server.as_ref(),
                 low_disk.build_server.as_ref(),
             ),
+            scheduler: scheduler_report(&scheduler_prune),
+            cache_total: GcCacheTotalReport {
+                remaining_managed_bytes: cache_total.remaining_managed_bytes,
+                max_total_bytes: cache_total.max_total_bytes,
+                over_budget: cache_total.over_budget,
+            },
         })?;
     } else {
         for line in low_disk_notice {
             println!("{line}");
         }
         print_gc_store_outcome(&report_outcome, dry_run);
+        print_scheduler_removals(&scheduler_prune, dry_run);
         // This collection is independent of the managed-target walk below,
         // so report it even if that walk failed.
         print_incremental_removals(&incremental, dry_run);
@@ -422,6 +444,16 @@ pub(super) fn run(
         }
         for line in low_disk.lines {
             println!("{line}");
+        }
+        if let Some(max) = retention.max_total_bytes {
+            let verb = if dry_run { "would remain" } else { "remain" };
+            println!(
+                "{} logical {verb} in managed cache against gc.max_total_size ({}); build-server inputs are excluded",
+                ByteSize::b(cache_total.remaining_managed_bytes)
+                    .display()
+                    .iec(),
+                ByteSize::b(max).display().iec(),
+            );
         }
     }
     if !dry_run {
@@ -628,6 +660,67 @@ pub(super) fn merged_target_report(
 /// Generated trees get the first, small claim on the shared incremental
 /// budget: at most their current bytes or one tenth of the share. Incremental
 /// units then use the remainder, so busy incremental state cannot starve them.
+fn collect_scheduler(
+    config: &Config,
+    retention: &RetentionSettings,
+    dry_run: bool,
+) -> crate::scheduler::FlightPrune {
+    let limits = crate::scheduler::FlightLimits::for_total_budget(retention.max_total_bytes);
+    match crate::scheduler::prune_flights(&config.cache_dir, limits, dry_run) {
+        Ok(prune) => prune,
+        Err(error) => {
+            log::warn!("scheduler flights were not collected: {error}");
+            let remaining = crate::scheduler::flight_stats(&config.cache_dir).unwrap_or_default();
+            crate::scheduler::FlightPrune {
+                remaining,
+                ..crate::scheduler::FlightPrune::default()
+            }
+        }
+    }
+}
+
+fn manifest_retention(retention: &RetentionSettings) -> store::TaskManifestRetention {
+    store::TaskManifestRetention::for_total_budget(retention.max_total_bytes)
+}
+
+fn scheduler_report(prune: &crate::scheduler::FlightPrune) -> GcSchedulerReport {
+    GcSchedulerReport {
+        removed_bases: prune.removed_bases,
+        removed_files: prune.removed_files,
+        removed_bytes: prune.removed_bytes,
+        kept_active: prune.kept_active,
+        remaining_bases: prune.remaining.bases,
+        remaining_bytes: prune.remaining.bytes,
+        over_limit: prune.over_limit,
+    }
+}
+
+fn scheduler_removal_lines(prune: &crate::scheduler::FlightPrune, dry_run: bool) -> Vec<String> {
+    let mut lines = Vec::new();
+    let verb = if dry_run { "would remove" } else { "removed" };
+    if prune.removed_bases > 0 || prune.removed_files > 0 {
+        lines.push(format!(
+            "{verb} {} scheduler flight bases ({} files, {} logical)",
+            prune.removed_bases,
+            prune.removed_files,
+            ByteSize::b(prune.removed_bytes).display().iec(),
+        ));
+    }
+    if prune.kept_active > 0 {
+        lines.push(format!(
+            "kept {} locked scheduler flights",
+            prune.kept_active
+        ));
+    }
+    lines
+}
+
+fn print_scheduler_removals(prune: &crate::scheduler::FlightPrune, dry_run: bool) {
+    for line in scheduler_removal_lines(prune, dry_run) {
+        println!("{line}");
+    }
+}
+
 fn collect_generated_first(
     config: &Config,
     share: Option<u64>,
@@ -1018,6 +1111,10 @@ pub(super) fn run_sweep_body(config: &Config, retention: &RetentionSettings) -> 
     }
     let mut sweep = Sweep::default();
     let build_server = collect_build_server_first(config, retention, false);
+    let scheduler_prune = collect_scheduler(config, retention, false);
+    sweep
+        .lines
+        .extend(scheduler_removal_lines(&scheduler_prune, false));
     let pruned = prune_targets(config, retention, config.gc.max_bytes);
     sweep.delta.freed_target_bytes = pruned.freed_bytes.saturating_add(
         build_server
@@ -1028,21 +1125,25 @@ pub(super) fn run_sweep_body(config: &Config, retention: &RetentionSettings) -> 
         .lines
         .extend(build_server_removal_lines(build_server.as_ref(), false));
     sweep.lines.extend(pruned.removals);
-    let non_store_bytes = pruned.remaining_bytes.or_else(|| {
-        let target_bytes = target::stats(&config.target.root).ok()?.bytes;
-        let incremental_bytes = crate::incremental::stats(&config.cache_dir.join("incremental"))
-            .ok()?
-            .bytes;
-        let generated_bytes =
-            crate::out_dir::stats(&config.cache_dir.join(crate::out_dir::ROOT))?.remaining_bytes;
-        Some(
-            target_bytes
-                .saturating_add(incremental_bytes)
-                .saturating_add(generated_bytes),
-        )
-    });
+    let non_store_bytes = pruned
+        .remaining_bytes
+        .or_else(|| {
+            let target_bytes = target::stats(&config.target.root).ok()?.bytes;
+            let incremental_bytes =
+                crate::incremental::stats(&config.cache_dir.join("incremental"))
+                    .ok()?
+                    .bytes;
+            let generated_bytes =
+                crate::out_dir::stats(&config.cache_dir.join(crate::out_dir::ROOT))?
+                    .remaining_bytes;
+            Some(
+                target_bytes
+                    .saturating_add(incremental_bytes)
+                    .saturating_add(generated_bytes),
+            )
+        })
+        .map(|bytes| bytes.saturating_add(scheduler_prune.remaining.bytes));
     let store_budget = store_budget(retention, config.gc.max_bytes, non_store_bytes);
-    crate::scheduler::prune_flights(&config.cache_dir);
     crate::scheduler::prune_test_history(&config.cache_dir);
     prune_probe_records(config);
     let selection = store::CompilerSelection {
@@ -1050,24 +1151,29 @@ pub(super) fn run_sweep_body(config: &Config, retention: &RetentionSettings) -> 
         release: None,
     };
     let stale = stale_compilers(&config.store_dir(), &selection, false);
-    let outcome =
-        match store::gc_with_sessions(&config.store_dir(), store_budget, retention.sessions()) {
-            Ok(outcome) => with_stale_compilers(stale, outcome),
-            Err(error) => {
-                log::warn!("the store was not swept: {error}");
-                // The budget sweep did not measure the store, so measure it here
-                // rather than report the empty default as what remains.
-                let remaining =
-                    store::stats(&config.store_dir()).map_or(0, |stats| stats.total_bytes());
-                with_stale_compilers(
-                    stale,
-                    store::GcOutcome {
-                        remaining_bytes: remaining,
-                        ..store::GcOutcome::default()
-                    },
-                )
-            }
-        };
+    let limits = store::GcLimits {
+        max_store_bytes: store_budget,
+        manifests: manifest_retention(retention),
+        sessions: retention.sessions(),
+    };
+    let outcome = match store::gc_with_limits(&config.store_dir(), limits, false) {
+        Ok(outcome) => with_stale_compilers(stale, outcome),
+        Err(error) => {
+            log::warn!("the store was not swept: {error}");
+            // The budget sweep did not measure the store, so measure it here
+            // rather than report the empty default as what remains.
+            let remaining =
+                store::stats(&config.store_dir()).map_or(0, |stats| stats.total_bytes());
+            with_stale_compilers(
+                stale,
+                store::GcOutcome {
+                    remaining_bytes: remaining,
+                    remaining_store_bytes: remaining,
+                    ..store::GcOutcome::default()
+                },
+            )
+        }
+    };
     sweep.delta.freed_store_bytes = outcome.removed_bytes;
     if outcome.removed_bytes > 0 {
         sweep.lines.push(evictions(&outcome));
@@ -1099,14 +1205,14 @@ pub(super) fn run_sweep_body(config: &Config, retention: &RetentionSettings) -> 
     let non_store_bytes =
         remeasured_non_store_bytes(config, retention, non_store_bytes, low_disk_freed);
     let warning_remaining =
-        non_store_bytes.map(|bytes| report_outcome.remaining_bytes.saturating_add(bytes));
+        non_store_bytes.map(|bytes| report_outcome.remaining_store_bytes.saturating_add(bytes));
     if let Some(warning) = total_budget_warning(retention, warning_remaining, false) {
         log::warn!("{warning}");
         sweep.lines.push(warning);
     }
     record_holdings(
         config,
-        report_outcome.remaining_bytes,
+        report_outcome.remaining_store_bytes,
         non_store_bytes,
         build_server_holding(build_server.as_ref(), low_disk.build_server.as_ref()),
     );
@@ -1918,11 +2024,18 @@ fn add_gc_outcome(total: &mut store::GcOutcome, outcome: store::GcOutcome) {
     total.removed_task_manifests = total
         .removed_task_manifests
         .saturating_add(outcome.removed_task_manifests);
+    total.removed_task_manifest_bytes = total
+        .removed_task_manifest_bytes
+        .saturating_add(outcome.removed_task_manifest_bytes);
     total.removed_session_streams = total
         .removed_session_streams
         .saturating_add(outcome.removed_session_streams);
     total.removed_bytes = total.removed_bytes.saturating_add(outcome.removed_bytes);
     total.remaining_bytes = outcome.remaining_bytes;
+    total.remaining_task_manifests = outcome.remaining_task_manifests;
+    total.remaining_task_manifest_bytes = outcome.remaining_task_manifest_bytes;
+    total.remaining_metadata_bytes = outcome.remaining_metadata_bytes;
+    total.remaining_store_bytes = outcome.remaining_store_bytes;
 }
 
 impl LowDiskCollection {
@@ -2020,7 +2133,15 @@ fn current_non_store_bytes(config: &Config) -> Option<u64> {
         .bytes;
     let generated =
         crate::out_dir::stats(&config.cache_dir.join(crate::out_dir::ROOT))?.remaining_bytes;
-    Some(target.saturating_add(incremental).saturating_add(generated))
+    let scheduler = crate::scheduler::flight_stats(&config.cache_dir)
+        .ok()?
+        .bytes;
+    Some(
+        target
+            .saturating_add(incremental)
+            .saturating_add(generated)
+            .saturating_add(scheduler),
+    )
 }
 
 /// A disk found with less free space than `gc.min_free_size` asks for.

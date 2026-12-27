@@ -1408,11 +1408,28 @@ fn exec_marker(project_root: &Path) -> String {
     if let Some(origin) = project_origin_marker(project_root) {
         return origin;
     }
+    if let Ok(manifest) = std::fs::read(project_root.join("Cargo.toml")) {
+        return format!("cargo-toml\0{}", CacheDigest::blake3(&manifest).hash);
+    }
+    if is_temporary_project_root(project_root) {
+        return "temporary-project".to_string();
+    }
     project_root
         .file_name()
         .unwrap_or_default()
         .to_string_lossy()
         .into_owned()
+}
+
+/// Whether `project_root` sits under the system temporary directory.
+///
+/// Temporary directories get a random basename, so they share one marker
+/// instead of minting a new identity per directory.
+fn is_temporary_project_root(project_root: &Path) -> bool {
+    let temp = std::env::temp_dir();
+    let temp = std::fs::canonicalize(&temp).unwrap_or(temp);
+    let root = std::fs::canonicalize(project_root).unwrap_or_else(|_| project_root.to_path_buf());
+    root.starts_with(temp)
 }
 
 /// The origin URL names a project the same way in every worktree and clone,

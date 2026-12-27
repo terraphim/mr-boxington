@@ -1023,7 +1023,7 @@ fn the_sweep_keeps_fresh_and_held_flights_and_drops_the_rest() {
     backdate("rustc-old");
     backdate("rustc-held");
 
-    prune_flights(cache.path());
+    prune_flights(cache.path(), FlightLimits::for_total_budget(None), false).unwrap();
 
     assert!(!inflight.join("rustc-old").exists(), "stale flights go");
     assert!(!inflight.join("rustc-old.prediction").exists());
@@ -8302,4 +8302,147 @@ fn a_request_that_fits_behind_one_that_does_not_is_known_to_wait_on_a_pass() {
     assert_eq!((outlook.ahead, outlook.room), (1, 2));
     assert!(!outlook.passes);
     drop(first);
+}
+
+fn write_flight_group(
+    cache: &Path,
+    name: &str,
+    age: Duration,
+    with_siblings: bool,
+) -> Vec<PathBuf> {
+    let directory = cache.join(SCHEDULER_DIR).join(INFLIGHT_DIR);
+    std::fs::create_dir_all(&directory).unwrap();
+    let mut entries = vec![(name.to_string(), 10_usize)];
+    if with_siblings {
+        entries.push((format!("{name}.prediction"), 20));
+        entries.push((format!("{name}.attempt"), 30));
+        entries.push((format!("{name}.owner"), 40));
+    }
+    let when = std::time::SystemTime::now() - age;
+    entries
+        .into_iter()
+        .map(|(file, bytes)| {
+            let path = directory.join(file);
+            std::fs::write(&path, vec![b'x'; bytes]).unwrap();
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_times(std::fs::FileTimes::new().set_modified(when))
+                .unwrap();
+            path
+        })
+        .collect()
+}
+
+fn flight_limits(max_age: Duration, max_bases: usize, max_bytes: u64) -> FlightLimits {
+    FlightLimits {
+        max_age,
+        max_bases,
+        max_bytes,
+    }
+}
+
+#[test]
+fn flight_stats_groups_prediction_attempt_owner_and_base() {
+    let cache = tempfile::tempdir().unwrap();
+    write_flight_group(cache.path(), "rustc-one", Duration::from_secs(10), true);
+    let dir = cache.path().join(SCHEDULER_DIR).join(INFLIGHT_DIR);
+    std::fs::write(dir.join("rustc-one.owner"), vec![b'y'; 5]).unwrap();
+    let orphan = dir.join("rustc-orphan.prediction");
+    std::fs::write(&orphan, vec![b'z'; 7]).unwrap();
+
+    let stats = flight_stats(cache.path()).unwrap();
+
+    assert_eq!(stats.bases, 1);
+    assert_eq!(stats.files, 5);
+    assert_eq!(stats.bytes, 10 + 20 + 30 + 5 + 7);
+}
+
+#[test]
+fn prune_flights_removes_oldest_unlocked_until_under_cap() {
+    let cache = tempfile::tempdir().unwrap();
+    let oldest = write_flight_group(cache.path(), "rustc-oldest", Duration::from_secs(300), true);
+    let middle = write_flight_group(cache.path(), "rustc-middle", Duration::from_secs(200), true);
+    let newest = write_flight_group(cache.path(), "rustc-newest", Duration::from_secs(100), true);
+
+    let prune = prune_flights(
+        cache.path(),
+        flight_limits(Duration::from_secs(30 * 24 * 60 * 60), 16, 250),
+        false,
+    )
+    .unwrap();
+
+    assert_eq!(prune.removed_bases, 1);
+    assert_eq!(prune.removed_files, 4);
+    assert_eq!(prune.removed_bytes, 100);
+    assert_eq!(prune.remaining.bases, 2);
+    assert_eq!(prune.remaining.files, 8);
+    assert_eq!(prune.remaining.bytes, 200);
+    assert!(!prune.over_limit);
+    assert!(oldest.iter().all(|path| !path.exists()));
+    assert!(middle.iter().all(|path| path.exists()));
+    assert!(newest.iter().all(|path| path.exists()));
+}
+
+#[test]
+fn prune_flights_keeps_locked_and_reports_over_limit() {
+    let cache = tempfile::tempdir().unwrap();
+    let files = write_flight_group(cache.path(), "rustc-locked", Duration::from_secs(60), true);
+    let base = &files[0];
+    let mut held = fslock::LockFile::open(base).unwrap();
+    held.lock().unwrap();
+    let limits = flight_limits(Duration::from_secs(30 * 24 * 60 * 60), 0, u64::MAX);
+
+    let dry = prune_flights(cache.path(), limits, true).unwrap();
+    assert_eq!(dry.kept_active, 1);
+    assert_eq!(dry.removed_bases, 0);
+    assert!(dry.over_limit);
+    assert!(files.iter().all(|path| path.exists()));
+
+    let prune = prune_flights(cache.path(), limits, false).unwrap();
+    assert_eq!(prune.kept_active, 1);
+    assert_eq!(prune.remaining.bases, 1);
+    assert!(prune.over_limit);
+    assert!(files.iter().all(|path| path.exists()));
+    held.unlock().unwrap();
+    drop(held);
+
+    let prune = prune_flights(cache.path(), limits, false).unwrap();
+    assert_eq!(prune.removed_bases, 1);
+    assert_eq!(prune.remaining.bases, 0);
+    assert!(files.iter().all(|path| !path.exists()));
+}
+
+#[test]
+fn prune_flights_removes_siblings_then_base() {
+    let cache = tempfile::tempdir().unwrap();
+    let files = write_flight_group(cache.path(), "rustc-all", Duration::from_secs(10), true);
+    let limits = flight_limits(Duration::from_secs(30 * 24 * 60 * 60), 0, u64::MAX);
+
+    let prune = prune_flights(cache.path(), limits, false).unwrap();
+
+    assert_eq!(prune.removed_bases, 1);
+    assert_eq!(prune.removed_files, 4);
+    assert_eq!(prune.removed_bytes, 100);
+    assert!(files.iter().all(|path| !path.exists()));
+}
+
+#[test]
+fn prune_flights_dry_run_matches_real_plan() {
+    let cache = tempfile::tempdir().unwrap();
+    let old = write_flight_group(cache.path(), "rustc-old", Duration::from_secs(300), true);
+    let fresh = write_flight_group(cache.path(), "rustc-fresh", Duration::from_secs(10), true);
+    let limits = flight_limits(Duration::from_secs(60), 16, u64::MAX);
+
+    let dry = prune_flights(cache.path(), limits, true).unwrap();
+    assert_eq!(dry.removed_bases, 1);
+    assert_eq!(dry.remaining.bases, 1);
+    assert!(old.iter().all(|path| path.exists()));
+    assert!(fresh.iter().all(|path| path.exists()));
+
+    let real = prune_flights(cache.path(), limits, false).unwrap();
+    assert_eq!(real, dry);
+    assert!(old.iter().all(|path| !path.exists()));
+    assert!(fresh.iter().all(|path| path.exists()));
 }

@@ -817,8 +817,12 @@ first. mbx records a use when a build restores an object, at most once a day
 per object, so that order is to the day and does not depend on the
 filesystem's access-time settings. A poor choice costs a recompile, not correctness.
 
-The action-store budget covers action objects and results. Prediction data,
-checkout records, and temporary downloads add overhead.
+The action-store budget covers compiled action objects and results plus
+metadata: task manifests and their locks, compiler records, session streams,
+build receipts, checkout records, and export staging. `mbx gc` trims metadata
+and scheduler flights first, then evicts compiled content. Build-server inputs
+keep their separate `gc.build_server_max_size` budget and stay outside the
+combined budget. See [Cache metadata limits](/limits#cache-metadata-limits).
 
 ## Ordinary target directories {#ordinary-target-directories}
 

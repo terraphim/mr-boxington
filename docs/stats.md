@@ -95,6 +95,21 @@ bytes, durations are nanoseconds, and times are Unix timestamps in seconds; an
 unknown start time is `null`. Its field names identify estimates and
 cumulative counters. JSON never contains quips.
 
+The `cache` object keeps `bytes` as compiled content only and adds the full
+footprint. `metadata_bytes` covers action-store metadata plus scheduler flight
+bytes. The breakdown includes `task_manifests` and `task_manifest_bytes`,
+`task_manifest_locks` and `task_manifest_lock_bytes`, `compiler_records` and
+`compiler_record_bytes`, `session_stream_bytes`, `build_receipt_bytes`,
+`checkout_record_bytes`, `staging_bytes`, `scheduler_flights` and
+`scheduler_flight_bytes`, `incremental_bytes`, and `generated_bytes`.
+`managed_bytes` sums all trees that `gc.max_total_size` governs and excludes
+build-server inputs. `cache_dir_bytes` and `total_bytes` are the logical length
+of every file under the cache directory and include build-server inputs.
+`other_bytes` is any cache directory file outside the managed trees and
+build-server inputs. `build_server_inputs` and `build_server_input_bytes` stay
+separate, as in [`mbx cache stats`](/cli/cache/stats). `sharing` continues to
+use content bytes.
+
 Once outcomes are counted, `savings.compilations` holds the raw totals:
 `since_unix_secs`, `hits`, `misses`, `unconsulted`, `bypasses`,
 `verifications`, `incremental`, and `compiler_ns` with compiler time for

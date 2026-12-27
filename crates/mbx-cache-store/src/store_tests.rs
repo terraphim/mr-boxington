@@ -2194,9 +2194,10 @@ fn a_free_space_sweep_takes_results_left_unexported_too_long() {
 
         let swept = collect(
             store,
-            0,
+            Budget::Content(0),
             false,
             HashSet::new(),
+            TaskManifestRetention::default(),
             SessionRetention::default(),
             PendingExports::KeepRecent { now },
         )
@@ -2226,9 +2227,10 @@ fn a_free_space_sweep_keeps_a_group_just_inside_the_limit() {
 
     let swept = collect(
         store,
-        0,
+        Budget::Content(0),
         false,
         HashSet::new(),
+        TaskManifestRetention::default(),
         SessionRetention::default(),
         PendingExports::KeepRecent { now },
     )
@@ -2245,12 +2247,18 @@ fn a_free_space_sweep_reports_nothing_kept_when_it_evicts_nothing() {
     pending_export(store, "github-run-42/roomy");
 
     let swept = gc_for_free_space(store, u64::MAX, SessionRetention::default()).unwrap();
+    let metadata = metadata_footprint(store).unwrap();
+    let content = stats(store).unwrap().total_bytes();
 
     assert_eq!(
         swept,
         FreeSpaceOutcome {
             collected: GcOutcome {
-                remaining_bytes: stats(store).unwrap().total_bytes(),
+                remaining_bytes: content,
+                remaining_task_manifests: metadata.task_manifests,
+                remaining_task_manifest_bytes: metadata.task_manifest_bytes,
+                remaining_metadata_bytes: metadata.total_bytes(),
+                remaining_store_bytes: content.saturating_add(metadata.total_bytes()),
                 ..GcOutcome::default()
             },
             ..FreeSpaceOutcome::default()
@@ -2630,6 +2638,7 @@ fn leaves_a_store_within_budget_alone() {
         outcome,
         GcOutcome {
             remaining_bytes: 4,
+            remaining_store_bytes: 4,
             ..GcOutcome::default()
         }
     );
@@ -5128,4 +5137,383 @@ fn configured_session_limits_and_live_lock_apply_to_real_and_dry_gc() {
             .removed_session_streams,
         1
     );
+}
+
+#[test]
+fn metadata_footprint_counts_each_tree() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = directory.path();
+    let identity = "a".repeat(64);
+    let write = |relative: &str, bytes: usize| {
+        let path = store.join(relative);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, vec![b'x'; bytes]).unwrap();
+    };
+    write("cas/v1/object", 2);
+    write("action-results/v1/result.json", 3);
+    write(&format!("task-manifests/v1/{identity}.bin"), 4);
+    write(&format!("task-manifests/v1/locks/{identity}.lock"), 5);
+    write(&format!("task-manifests/compilers/v1/{identity}.json"), 6);
+    write("sessions/v1/session.jsonl", 7);
+    write("build-receipts/v1/receipt.json", 8);
+    write("checkouts/v1/record.json", 9);
+    write("import-staging/claim", 10);
+    write("remote/.tmp-pack", 11);
+    write("gc/v1/other", 12);
+    write("task-manifests/v1/notes.json", 13);
+
+    let footprint = footprint(store).unwrap();
+    assert_eq!(footprint.objects, 1);
+    assert_eq!(footprint.object_bytes, 2);
+    assert_eq!(footprint.action_results, 1);
+    assert_eq!(footprint.action_result_bytes, 3);
+    let metadata = footprint.metadata;
+    assert_eq!(
+        (metadata.task_manifests, metadata.task_manifest_bytes),
+        (1, 4)
+    );
+    assert_eq!(
+        (
+            metadata.task_manifest_locks,
+            metadata.task_manifest_lock_bytes
+        ),
+        (1, 5)
+    );
+    assert_eq!(
+        (metadata.compiler_records, metadata.compiler_record_bytes),
+        (1, 6)
+    );
+    assert_eq!(
+        (metadata.session_streams, metadata.session_stream_bytes),
+        (1, 7)
+    );
+    assert_eq!(
+        (metadata.build_receipts, metadata.build_receipt_bytes),
+        (1, 8)
+    );
+    assert_eq!(
+        (metadata.checkout_records, metadata.checkout_record_bytes),
+        (1, 9)
+    );
+    assert_eq!(metadata.staging_bytes, 21);
+    assert_eq!(metadata.other_bytes, 25);
+    assert_eq!(metadata.total_bytes(), 4 + 5 + 6 + 7 + 8 + 9 + 21 + 25);
+    assert_eq!(footprint.total_bytes(), 2 + 3 + metadata.total_bytes());
+}
+
+#[test]
+fn store_footprint_total_is_content_plus_metadata() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = directory.path();
+    let object = store_object(store, b"compiled");
+    let _ = object;
+    let identity = "b".repeat(64);
+    let manifest = task_manifest_path(store, &identity);
+    let lock = task_manifest_lock_path(store, &identity);
+    let record = mbx_cache_core::compiler_record_path(store, &identity).unwrap();
+    std::fs::create_dir_all(manifest.parent().unwrap()).unwrap();
+    std::fs::create_dir_all(lock.parent().unwrap()).unwrap();
+    std::fs::create_dir_all(record.parent().unwrap()).unwrap();
+    std::fs::write(&manifest, b"manifest").unwrap();
+    std::fs::write(&lock, b"lock").unwrap();
+    std::fs::write(&record, b"record").unwrap();
+
+    let footprint = footprint(store).unwrap();
+    assert_eq!(footprint.content_bytes(), 8);
+    assert_eq!(footprint.metadata.total_bytes(), 8 + 4 + 6);
+    assert_eq!(
+        footprint.total_bytes(),
+        footprint.content_bytes() + footprint.metadata.total_bytes()
+    );
+}
+
+fn young_manifest(store: &Path, identity: &str, bytes: usize, age: Duration) -> PathBuf {
+    write_manifest_aged(store, identity, bytes, age)
+}
+
+#[test]
+fn task_manifest_prune_respects_byte_cap_oldest_first() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = directory.path();
+    let oldest = "1".repeat(64);
+    let middle = "2".repeat(64);
+    let newest = "3".repeat(64);
+    let old_path = young_manifest(store, &oldest, 100, Duration::from_secs(300));
+    let middle_path = young_manifest(store, &middle, 100, Duration::from_secs(200));
+    let new_path = young_manifest(store, &newest, 100, Duration::from_secs(100));
+
+    let prune = prune_task_manifests_to_limits(
+        store,
+        TaskManifestRetention {
+            max_age: Some(TASK_MANIFEST_GRACE),
+            max_bytes: Some(220),
+            max_files: None,
+        },
+        false,
+    )
+    .unwrap();
+
+    assert_eq!(prune.removed_manifests, 1);
+    assert_eq!(prune.removed_bytes, 100);
+    assert_eq!(prune.remaining_manifests, 2);
+    assert_eq!(prune.remaining_bytes, 200);
+    assert!(!prune.over_limit);
+    assert!(!old_path.exists());
+    assert!(middle_path.exists());
+    assert!(new_path.exists());
+}
+
+#[test]
+fn task_manifest_prune_respects_file_cap() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = directory.path();
+    let oldest = "4".repeat(64);
+    let other = "5".repeat(64);
+    let newest = "6".repeat(64);
+    let old_path = young_manifest(store, &oldest, 10, Duration::from_secs(300));
+    let other_path = young_manifest(store, &other, 10, Duration::from_secs(200));
+    let new_path = young_manifest(store, &newest, 10, Duration::from_secs(100));
+
+    let prune = prune_task_manifests_to_limits(
+        store,
+        TaskManifestRetention {
+            max_age: Some(TASK_MANIFEST_GRACE),
+            max_bytes: None,
+            max_files: Some(2),
+        },
+        false,
+    )
+    .unwrap();
+
+    assert_eq!(prune.removed_manifests, 1);
+    assert_eq!(prune.remaining_manifests, 2);
+    assert!(!prune.over_limit);
+    assert!(!old_path.exists());
+    assert!(other_path.exists());
+    assert!(new_path.exists());
+}
+
+#[test]
+fn task_manifest_prune_keeps_live_claimed() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = directory.path().join("store");
+    let live_root = directory.path().join("live");
+    std::fs::create_dir_all(&live_root).unwrap();
+    let live = "7".repeat(64);
+    let unclaimed = "8".repeat(64);
+    record_checkout(&store, &live, &live_root, &live_root.join("target")).unwrap();
+    let live_path = young_manifest(&store, &live, 10, Duration::from_secs(300));
+    let dropped_path = young_manifest(&store, &unclaimed, 10, Duration::from_secs(200));
+
+    let prune = prune_task_manifests_to_limits(
+        &store,
+        TaskManifestRetention {
+            max_age: Some(TASK_MANIFEST_GRACE),
+            max_bytes: Some(1),
+            max_files: Some(1),
+        },
+        false,
+    )
+    .unwrap();
+
+    assert_eq!(prune.removed_manifests, 1);
+    assert!(live_path.exists());
+    assert!(!dropped_path.exists());
+    assert_eq!(prune.protected_manifests, 1);
+    assert!(prune.over_limit);
+}
+
+#[test]
+fn task_manifest_prune_keeps_locked_manifest() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = directory.path();
+    let identity = "9".repeat(64);
+    let path = young_manifest(store, &identity, 10, Duration::from_secs(60));
+    let lock_path = task_manifest_lock_path(store, &identity);
+    let mut held = fslock::LockFile::open(&lock_path).unwrap();
+    held.lock().unwrap();
+    let retention = TaskManifestRetention {
+        max_age: Some(TASK_MANIFEST_GRACE),
+        max_bytes: Some(1),
+        max_files: Some(1),
+    };
+
+    let dry = prune_task_manifests_to_limits(store, retention, true).unwrap();
+    assert_eq!(dry.removed_manifests, 0);
+    assert_eq!(dry.protected_manifests, 1);
+    assert!(dry.over_limit);
+
+    let prune = prune_task_manifests_to_limits(store, retention, false).unwrap();
+    assert_eq!(prune.removed_manifests, 0);
+    assert_eq!(prune.protected_manifests, 1);
+    assert!(prune.over_limit);
+    assert!(path.exists());
+    held.unlock().unwrap();
+    drop(held);
+
+    let prune = prune_task_manifests_to_limits(store, retention, false).unwrap();
+    assert_eq!(prune.removed_manifests, 1);
+    assert!(!path.exists());
+    assert!(!prune.over_limit);
+}
+
+#[test]
+fn task_manifest_prune_removes_stale_before_young() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = directory.path();
+    let stale = "a".repeat(64);
+    let young = "b".repeat(64);
+    let stale_path = young_manifest(store, &stale, 100, Duration::from_secs(3 * 24 * 60 * 60));
+    let young_path = young_manifest(store, &young, 40, Duration::from_secs(60));
+
+    let prune = prune_task_manifests_to_limits(
+        store,
+        TaskManifestRetention {
+            max_age: Some(TASK_MANIFEST_GRACE),
+            max_bytes: None,
+            max_files: None,
+        },
+        false,
+    )
+    .unwrap();
+
+    assert_eq!(prune.removed_manifests, 1);
+    assert!(!stale_path.exists());
+    assert!(young_path.exists());
+}
+
+#[test]
+fn task_manifest_prune_removes_idle_locks_and_compiler_records() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = directory.path();
+    let identity = "c".repeat(64);
+    let old = Duration::from_secs(3 * 24 * 60 * 60);
+    let manifest = young_manifest(store, &identity, 20, old);
+    let record = mbx_cache_core::compiler_record_path(store, &identity).unwrap();
+    std::fs::create_dir_all(record.parent().unwrap()).unwrap();
+    std::fs::write(&record, b"record").unwrap();
+    crate::filetime_compat::set_file_mtime(
+        &record,
+        filetime::FileTime::from_system_time(SystemTime::now() - old),
+    )
+    .unwrap();
+    let orphan_record_id = "d".repeat(64);
+    let orphan_record = mbx_cache_core::compiler_record_path(store, &orphan_record_id).unwrap();
+    std::fs::create_dir_all(orphan_record.parent().unwrap()).unwrap();
+    std::fs::write(&orphan_record, b"record").unwrap();
+    crate::filetime_compat::set_file_mtime(
+        &orphan_record,
+        filetime::FileTime::from_system_time(SystemTime::now() - old),
+    )
+    .unwrap();
+    let orphan_lock_id = "e".repeat(64);
+    let orphan_lock = task_manifest_lock_path(store, &orphan_lock_id);
+    std::fs::write(&orphan_lock, b"").unwrap();
+    crate::filetime_compat::set_file_mtime(
+        &orphan_lock,
+        filetime::FileTime::from_system_time(SystemTime::now() - old),
+    )
+    .unwrap();
+
+    let prune =
+        prune_task_manifests_to_limits(store, TaskManifestRetention::default(), false).unwrap();
+
+    assert_eq!(prune.removed_manifests, 1);
+    assert_eq!(prune.removed_locks, 2);
+    assert_eq!(prune.removed_compiler_records, 2);
+    assert!(!manifest.exists());
+    assert!(!record.exists());
+    assert!(!orphan_record.exists());
+    assert!(!orphan_lock.exists());
+    assert!(!task_manifest_lock_path(store, &identity).exists());
+}
+
+#[test]
+fn receipt_prune_runs_before_metadata_budget() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = directory.path().join("store");
+    let gone = directory.path().join("gone");
+    let identity = "f".repeat(64);
+    let prediction = ActionPrediction {
+        invocation: CacheDigest::blake3(b"invocation"),
+        action: CacheDigest::blake3(b"action"),
+        adapter: "rustc".into(),
+        payload: "{}".into(),
+    };
+    record_build_receipt(
+        &store,
+        &CacheDigest::blake3(b"run").hash,
+        &identity,
+        &gone,
+        None,
+        vec![prediction],
+    )
+    .unwrap();
+    let path = latest_receipt_path(&store, &gone);
+    let mut receipt: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    receipt["completed_nanos"] = 1_000_000_000u64.into();
+    std::fs::write(&path, serde_json::to_vec(&receipt).unwrap()).unwrap();
+    let long_ago = filetime::FileTime::from_unix_time(1_000_000_000, 0);
+    crate::filetime_compat::set_file_times(&path, long_ago, long_ago).unwrap();
+    let before = metadata_footprint(&store).unwrap().total_bytes();
+
+    let outcome = gc_with_limits(&store, GcLimits::default(), false).unwrap();
+
+    assert!(!path.exists());
+    assert!(outcome.remaining_metadata_bytes < before);
+    assert_eq!(
+        outcome.remaining_metadata_bytes,
+        metadata_footprint(&store).unwrap().total_bytes()
+    );
+}
+
+#[test]
+fn gc_with_limits_trims_metadata_before_content() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = directory.path();
+    let object = store_object(store, &[b'v'; 100]);
+    let identity = "1".repeat(64);
+    let manifest = young_manifest(store, &identity, 1000, Duration::from_secs(60));
+
+    let outcome = gc_with_limits(
+        store,
+        GcLimits {
+            max_store_bytes: 500,
+            manifests: TaskManifestRetention {
+                max_age: Some(TASK_MANIFEST_GRACE),
+                max_bytes: Some(200),
+                max_files: None,
+            },
+            sessions: SessionRetention::default(),
+        },
+        false,
+    )
+    .unwrap();
+
+    assert_eq!(outcome.removed_task_manifests, 1);
+    assert_eq!(outcome.removed_task_manifest_bytes, 1000);
+    assert!(!manifest.exists());
+    assert!(LocalCas::new(store).find(&object).unwrap().is_some());
+    assert_eq!(outcome.remaining_bytes, 100);
+    assert_eq!(outcome.remaining_store_bytes, 100);
+}
+
+#[test]
+fn gc_outcome_separates_content_and_store_bytes() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = directory.path();
+    let object = store_object(store, &[b'z'; 50]);
+    let identity = "2".repeat(64);
+    let manifest = young_manifest(store, &identity, 100, Duration::from_secs(60));
+
+    let outcome = gc_with_limits(store, GcLimits::default(), false).unwrap();
+
+    assert!(manifest.exists());
+    assert!(LocalCas::new(store).find(&object).unwrap().is_some());
+    assert_eq!(outcome.remaining_bytes, 50);
+    assert_eq!(outcome.remaining_task_manifests, 1);
+    assert_eq!(outcome.remaining_task_manifest_bytes, 100);
+    assert_eq!(outcome.remaining_metadata_bytes, 100);
+    assert_eq!(outcome.remaining_store_bytes, 150);
 }

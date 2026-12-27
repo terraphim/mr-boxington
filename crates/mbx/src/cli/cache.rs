@@ -340,6 +340,22 @@ pub(super) fn cache_stats(config: &Config, json: bool) -> Result<()> {
                 build_server_state.display()
             )
         })?;
+    let footprint = store::footprint(&store)?;
+    let scheduler = crate::scheduler::flight_stats(&config.cache_dir)?;
+    let cache_dir_bytes = crate::footprint::directory_bytes(&config.cache_dir)?;
+    let metadata_bytes = footprint
+        .metadata
+        .total_bytes()
+        .saturating_add(scheduler.bytes);
+    let managed_bytes = footprint
+        .content_bytes()
+        .saturating_add(metadata_bytes)
+        .saturating_add(views.bytes)
+        .saturating_add(incremental.bytes)
+        .saturating_add(generated.remaining_bytes);
+    let other_bytes = cache_dir_bytes
+        .saturating_sub(managed_bytes)
+        .saturating_sub(build_server.remaining_bytes);
     let combined_total_bytes = stats
         .total_bytes()
         .saturating_add(views.bytes)
@@ -369,6 +385,11 @@ pub(super) fn cache_stats(config: &Config, json: bool) -> Result<()> {
             generated_directories: generated.remaining_directories,
             generated_bytes: generated.remaining_bytes,
             combined_total_bytes,
+            metadata_bytes,
+            scheduler_flight_bytes: scheduler.bytes,
+            managed_bytes,
+            cache_dir_bytes,
+            other_bytes,
             build_server_inputs: build_server.remaining_inputs,
             build_server_input_bytes: build_server.remaining_bytes,
         });
@@ -416,9 +437,27 @@ pub(super) fn cache_stats(config: &Config, json: bool) -> Result<()> {
         ByteSize::b(generated.remaining_bytes).display().iec()
     );
     println!(
+        "cache metadata: {} (including scheduler flights)",
+        ByteSize::b(metadata_bytes).display().iec()
+    );
+    println!(
         "combined logical total: {}",
         ByteSize::b(combined_total_bytes).display().iec()
     );
+    println!(
+        "managed cache total: {}",
+        ByteSize::b(managed_bytes).display().iec()
+    );
+    println!(
+        "cache directory total: {} (includes build-server inputs)",
+        ByteSize::b(cache_dir_bytes).display().iec()
+    );
+    if other_bytes > 0 {
+        println!(
+            "unclassified cache files: {}",
+            ByteSize::b(other_bytes).display().iec()
+        );
+    }
     if build_server_state.is_dir() {
         println!(
             "build-server inputs: {} ({}), outside the combined total",
@@ -461,8 +500,13 @@ pub(super) struct CacheStatsReport {
     generated_directories: u64,
     generated_bytes: u64,
     combined_total_bytes: u64,
+    metadata_bytes: u64,
+    scheduler_flight_bytes: u64,
+    managed_bytes: u64,
+    cache_dir_bytes: u64,
+    other_bytes: u64,
     /// Files other machines sent this one as a build server, kept for later
-    /// compilations. Not part of `combined_total_bytes`.
+    /// compilations. Not part of `combined_total_bytes` or `managed_bytes`.
     build_server_inputs: u64,
     build_server_input_bytes: u64,
 }
@@ -484,6 +528,30 @@ pub(super) struct GcReport {
     pub(super) incremental: GcIncrementalReport,
     pub(super) generated: GcGeneratedReport,
     pub(super) build_server: GcBuildServerReport,
+    pub(super) scheduler: GcSchedulerReport,
+    pub(super) cache_total: GcCacheTotalReport,
+}
+
+/// Scheduler flight files, including `.prediction`, `.attempt`, and `.owner`
+/// siblings.
+#[derive(serde::Serialize)]
+pub(super) struct GcSchedulerReport {
+    pub(super) removed_bases: u64,
+    pub(super) removed_files: u64,
+    pub(super) removed_bytes: u64,
+    pub(super) kept_active: u64,
+    pub(super) remaining_bases: u64,
+    pub(super) remaining_bytes: u64,
+    pub(super) over_limit: bool,
+}
+
+/// Remaining managed cache bytes against the combined budget. Build-server
+/// inputs are reported separately and excluded from this figure.
+#[derive(serde::Serialize)]
+pub(super) struct GcCacheTotalReport {
+    pub(super) remaining_managed_bytes: u64,
+    pub(super) max_total_bytes: Option<u64>,
+    pub(super) over_budget: bool,
 }
 
 /// Inputs other machines sent this one as a build server, and sandboxes their
@@ -512,9 +580,14 @@ pub(super) struct GcActionStoreReport {
     pub(super) removed_action_results: u64,
     pub(super) removed_checkout_records: u64,
     pub(super) removed_task_manifests: u64,
+    pub(super) removed_task_manifest_bytes: u64,
     pub(super) removed_session_streams: u64,
     pub(super) removed_bytes: u64,
     pub(super) remaining_bytes: u64,
+    pub(super) remaining_task_manifests: u64,
+    pub(super) remaining_task_manifest_bytes: u64,
+    pub(super) remaining_metadata_bytes: u64,
+    pub(super) remaining_store_bytes: u64,
 }
 
 #[derive(serde::Serialize)]

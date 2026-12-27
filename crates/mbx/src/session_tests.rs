@@ -3431,3 +3431,52 @@ fn only_the_owner_can_open_a_session_directory() {
     let mode = directory.path().metadata().unwrap().permissions().mode();
     assert_eq!(mode & 0o077, 0, "{mode:o}");
 }
+
+#[test]
+fn exec_identity_uses_cargo_toml_digest_without_lockfile() {
+    let first = tempfile::tempdir().unwrap();
+    let second = tempfile::tempdir().unwrap();
+    let third = tempfile::tempdir().unwrap();
+    let manifest = "[package]\nname = \"shared\"\nversion = \"0.1.0\"\n";
+    std::fs::write(first.path().join("Cargo.toml"), manifest).unwrap();
+    std::fs::write(second.path().join("Cargo.toml"), manifest).unwrap();
+    std::fs::write(
+        third.path().join("Cargo.toml"),
+        "[package]\nname = \"other\"\n",
+    )
+    .unwrap();
+    let command = ["make".to_string()];
+
+    assert_eq!(
+        exec_identity(first.path(), &command),
+        exec_identity(second.path(), &command)
+    );
+    assert_ne!(
+        exec_identity(first.path(), &command),
+        exec_identity(third.path(), &command)
+    );
+}
+
+#[test]
+fn exec_identity_temp_roots_without_marker_share_identity() {
+    let first = tempfile::tempdir().unwrap();
+    let second = tempfile::tempdir().unwrap();
+    let command = ["make".to_string(), "all".to_string()];
+
+    assert_eq!(
+        exec_identity(first.path(), &command),
+        exec_identity(second.path(), &command)
+    );
+}
+
+#[test]
+fn exec_identity_non_temp_fallback_uses_directory_name() {
+    assert_eq!(
+        exec_marker(Path::new("/usr/local/src/stable-project-a")),
+        "stable-project-a"
+    );
+    assert_eq!(
+        exec_marker(Path::new("/usr/local/src/stable-project-b")),
+        "stable-project-b"
+    );
+}

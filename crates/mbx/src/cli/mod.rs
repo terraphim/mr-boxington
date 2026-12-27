@@ -144,19 +144,27 @@ enum Commands {
     /// Collect build state and evict store objects to fit the size budgets.
     ///
     /// mbx collects learned incremental units and managed targets first, then
-    /// evicts store objects until the action store fits its budget
-    /// (`--max-size`, or `gc.max_size` by default, lowered when
-    /// `gc.max_total_size` leaves less room). Under a combined budget,
-    /// incremental state and generated source trees default to a cap of 10%
-    /// of the total, at least 10 GiB but never above the total.
+    /// trims scheduler flights and trims action-store metadata before evicting
+    /// content. The store budget (`--max-size`, or `gc.max_size` by default,
+    /// lowered when `gc.max_total_size` leaves less room) covers compiled
+    /// objects and results plus remaining metadata such as task manifests,
+    /// locks, compiler records, session streams, build receipts, checkout
+    /// records, and staging. Task manifests and scheduler flights have byte
+    /// and count caps, narrowed as shares of `gc.max_total_size`. Under a
+    /// combined budget, incremental state and generated source trees default
+    /// to a cap of 10% of the total, at least 10 GiB but never above the
+    /// total. Build-server inputs keep their separate
+    /// `gc.build_server_max_size` budget and stay outside `gc.max_total_size`.
     /// When a disk has less free space than `gc.min_free_size`, mbx also
-    /// collects past those budgets to free
-    /// the shortfall: private state and managed targets go first, then shared
-    /// store objects, even below `gc.max_size`. Active state, held incremental
-    /// locks, and explicitly kept targets stay, so a disk filled by something
-    /// else can remain short.
+    /// collects past those budgets to free the shortfall: private state and
+    /// managed targets go first, then shared store objects, even below
+    /// `gc.max_size`. Active state, held incremental locks, live-claimed
+    /// manifests, locked flights, and explicitly kept targets stay, so a disk
+    /// filled by something else can remain short.
     ///
-    /// An evicted object is rebuilt when a build needs it again.
+    /// `--dry-run` plans the same metadata and scheduler removals without
+    /// changing files. An evicted object is rebuilt when a build needs it
+    /// again.
     Gc(gc::GcArgs),
     /// Inspect and manage the local cache.
     ///

@@ -196,8 +196,12 @@ max_total_size = "50GiB"
 Or run `mbx settings set gc.max_total_size 50GiB`. The environment equivalent is
 `MBX_GC_MAX_TOTAL_SIZE`.
 
-The budget covers action-store objects and results, managed targets, learned
+The budget covers action-store content and metadata, managed targets, learned
 incremental state, and [generated source trees](/limits#out-dir-sharing).
+Metadata includes task manifests and their locks, compiler records, session
+streams, build receipts, checkout records, and export staging. Build-server
+inputs keep their separate `gc.build_server_max_size` budget and stay outside
+this total.
 These components share the budget without the usual disk-scaled size caps;
 learned incremental state and generated source trees default to a cap of 10%
 of the total, at least 10 GiB but never above the total.
@@ -219,22 +223,28 @@ based on measured rebuild cost.
 
 The budget is a **logical-byte collection target**, not a physical disk quota.
 Hard-linked files count once within learned incremental state and within
-managed targets, but other shared blocks can make physical usage smaller, while metadata, session history,
-and temporary files add overhead outside the budget. Builds can exceed the
-budget between sweeps. Active builds, held incremental session locks, explicitly
-kept targets, and untracked state can also prevent collection from reaching it;
-mbx warns when the combined remainder exceeds the budget. If a component cannot
-be measured, mbx reports that the combined budget could not be verified and
-conservatively gives the action store no remaining allowance. Use
-`mbx gc --dry-run` to inspect collection, or `mbx gc --json` for each
+managed targets, but other shared blocks can make physical usage smaller.
+Builds can exceed the budget between sweeps. Active builds, held incremental
+session locks, live-claimed task manifests, locked scheduler flights,
+explicitly kept targets, and untracked state can also prevent collection from
+reaching it; mbx warns when the combined remainder exceeds the budget. If a
+component cannot be measured, mbx reports that the combined budget could not
+be verified and conservatively gives the action store no remaining allowance.
+Use `mbx gc --dry-run` to inspect collection, or `mbx gc --json` for each
 component's logical sizes.
 
-Prediction manifests are outside the byte budget. `mbx gc` removes a
-manifest, and its lock file, once no live checkout claims its identity and it
-has gone a day untouched. The next build of that identity starts without
-prefetch hints and writes a new manifest. `mbx gc --dry-run` reports them as
-unclaimed task manifests, and `mbx gc --json` as
-`action_store.removed_task_manifests`.
+Task manifests and scheduler flights have byte and count caps. `mbx gc`
+removes unclaimed task manifests and their locks oldest first when over a cap,
+and removes an unclaimed manifest once it has gone 24 hours untouched. Live
+checkouts and held locks protect an entry, and overage is reported. Scheduler
+flights keep a 30-day age limit plus a byte cap of 64 MiB and a 16,384-base
+cap. When `gc.max_total_size` is set, the manifest byte cap narrows to an
+eighth of the total, at least 64 MiB, and the flight byte cap narrows to a
+thirty-second, at least 8 MiB. Build receipts for deleted workspaces keep
+their six-hour export grace. `mbx gc` trims metadata before compiled content.
+`mbx gc --dry-run` plans the same metadata and scheduler removals without
+changing files. `mbx gc --json` reports them in `action_store`, `scheduler`,
+and `cache_total`.
 
 One budget applies even when managed targets live on a different disk from the
 cache directory; free-space safeguards still operate per disk. Setting
